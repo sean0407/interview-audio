@@ -441,6 +441,9 @@ pub(crate) fn run(mut timeline: Timeline, sides: usize, from: &Receiver<Caught>,
     while !ending() && !left.is_empty() {
         let first = from.recv_timeout(TICK);
         let gone = matches!(first, Err(RecvTimeoutError::Disconnected));
+        // Before the rest is taken: were it after, and this thread had to wait
+        // in between, what came meanwhile would be late though it is there.
+        let at = now();
         for caught in first.into_iter().chain(from.try_iter().take(AT_ONCE)) {
             match caught {
                 Caught::Sound(side, packet) => timeline.push(side, packet),
@@ -462,7 +465,7 @@ pub(crate) fn run(mut timeline: Timeline, sides: usize, from: &Receiver<Caught>,
                 later.push_back((timeline.came(side), Out::Lost(side, Why::Failed("the capture ended by itself".into()))));
             }
         }
-        hand_on(&mut timeline, now(), &mut later, &mut out);
+        hand_on(&mut timeline, at, &mut later, &mut out);
     }
     // What has come counts, but nothing more is waited for.
     for caught in from.try_iter().take(AT_ONCE) {

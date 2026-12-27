@@ -661,14 +661,15 @@ impl Lane {
 
     /// The sound is over: the last words.
     fn finish(&mut self) -> Result<(), Why> {
-        let coming = [self.next.take(), self.first.take()];
+        let mut coming: Vec<Coming> = [self.next.take(), self.first.take()].into_iter().flatten().collect();
         if let Some(now) = self.now.take() {
             // A language that hasn't caught up doesn't count.
-            drop(coming);
+            coming.clear();
             let heard = self.last_words(now);
             self.hear(heard);
         } else {
-            let _ = coming.into_iter().flatten().any(|c| self.finish_coming(c));
+            self.wait_for_one(&mut coming);
+            let _ = coming.into_iter().any(|c| self.finish_coming(c));
         }
         self.release(false);
         while !self.held.is_empty() {
@@ -676,6 +677,39 @@ impl Lane {
             self.release(false);
         }
         self.broken.take().map_or(Ok(()), Err)
+    }
+
+    /// Until one of them is open, as all that was said waits for it, or until
+    /// none can be or it is too late.
+    fn wait_for_one(&mut self, coming: &mut [Coming]) {
+        let since = self.end_began();
+        loop {
+            for c in coming.iter_mut() {
+                let Stage::Opening(opening) = &c.stage else { continue };
+                c.stage = match opening.try_recv() {
+                    Err(TryRecvError::Empty) => continue,
+                    Err(TryRecvError::Disconnected) => Stage::Broken(crashed()),
+                    Ok(Err(e)) => Stage::Broken(failed(e)),
+                    Ok(Ok(h)) => Stage::Loading(Ear::new(h)),
+                };
+            }
+            let open = coming.iter().any(|c| matches!(c.stage, Stage::Loading(_) | Stage::CatchingUp(..)));
+            let opening = coming.iter().any(|c| matches!(c.stage, Stage::Opening(_)));
+            if open || !opening || self.too_late(since) {
+                return;
+            }
+            sleep(TICK / 4);
+        }
+    }
+
+    /// Since when the last words are waited for.
+    fn end_began(&self) -> Instant {
+        self.shared.ending.get().map_or_else(Instant::now, |e| e.0)
+    }
+
+    /// Nobody waits for them any more.
+    fn too_late(&self, since: Instant) -> bool {
+        since.elapsed() >= LAST_WORDS || self.shared.ending.get().is_some_and(|e| !e.1)
     }
 
     /// With nothing else there, even one that isn't ready may make something
@@ -713,12 +747,12 @@ impl Lane {
     /// Meanwhile the held words go on.
     fn last_words(&mut self, ear: Ear) -> Vec<Heard> {
         let last = ear.finish(&self.recent);
-        let since = self.shared.ending.get().map_or_else(Instant::now, |e| e.0);
+        let since = self.end_began();
         loop {
             match last.recv_timeout(TICK) {
                 Ok(heard) => return heard,
                 Err(RecvTimeoutError::Disconnected) => return vec![Heard::Failed(crashed())],
-                Err(RecvTimeoutError::Timeout) if since.elapsed() >= LAST_WORDS || self.shared.ending.get().is_some_and(|e| !e.1) => return vec![],
+                Err(RecvTimeoutError::Timeout) if self.too_late(since) => return vec![],
                 Err(RecvTimeoutError::Timeout) => self.release(false),
             }
         }

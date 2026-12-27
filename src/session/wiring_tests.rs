@@ -432,18 +432,166 @@ fn another_device_has_its_echo_measured_anew() {
     }
 }
 
-/// What was said just before `stop` is not left behind.
+/// Devices whose time the test makes, however slow the computer is.
+struct Clocked {
+    now: Mutex<f64>,
+    to: Mutex<Option<SyncSender<Caught>>>,
+}
+
+impl Clocked {
+    /// Hands over the `nth` packet of a side.
+    fn hand_over(&self, side: usize, nth: usize, hears: Hears) {
+        let samples = (nth * FRAME..(nth + 1) * FRAME).map(|i| hears(i as f64 / RATE)).collect();
+        let to = lock(&self.to).clone().unwrap();
+        to.send(Caught::Sound(side, Packet { at: UP + nth as f64 * 0.02, rate: RATE, samples })).unwrap();
+    }
+
+    /// It is just after that many packets.
+    fn passed(&self, packets: usize) {
+        *lock(&self.now) = UP + packets as f64 * 0.02 + 0.001;
+    }
+}
+
+impl Devices for Clocked {
+    fn now(&self) -> f64 {
+        *lock(&self.now)
+    }
+
+    fn listen(&self, _: Wanted, to: SyncSender<Caught>) -> Result<(Box<dyn Send>, Missing)> {
+        *lock(&self.to) = Some(to);
+        Ok((Box::new(()), vec![]))
+    }
+}
+
+fn clocked() -> (Session, Arc<Recorder>, Arc<Clocked>) {
+    let e = Arc::new(Recorder::default());
+    let d = Arc::new(Clocked { now: Mutex::new(UP), to: Mutex::default() });
+    (Session::listen(CALL, Lang::ZhTw, e.clone(), d.clone()).unwrap(), e, d)
+}
+
+/// What the engines got, once it is `enough`; or what it is after a minute. A
+/// slow computer may still be handing it on when `stop` has to return.
+fn tapes(e: &Recorder, enough: impl Fn(&[Vec<f32>]) -> bool) -> Vec<Vec<f32>> {
+    let t = Instant::now();
+    loop {
+        let all: Vec<Vec<f32>> = lock(&e.0).iter().map(|t| lock(t).clone()).collect();
+        if enough(&all) || t.elapsed() > Duration::from_secs(60) {
+            return all;
+        }
+        sleep(TICK);
+    }
+}
+
+fn both_began(all: &[Vec<f32>]) -> bool {
+    all.len() == 2 && all.iter().all(|t| !t.is_empty())
+}
+
+/// How many samples of the microphone's voice there are.
+fn voiced(all: &[Vec<f32>]) -> usize {
+    all.iter().map(|t| t.iter().filter(|v| **v > 0.1).count()).max().unwrap_or(0)
+}
+
+/// What was said just before `stop` is not left behind. The other side sends
+/// nothing, so that the last half a second still waits for it.
 #[test]
 fn the_last_moment_is_heard_too() {
+    for _ in 0..20 {
+        let (s, e, d) = clocked();
+        for i in 0..75 {
+            d.hand_over(1, i, |_| 0.2);
+            d.passed(i + 1);
+        }
+        tapes(&e, both_began);
+        s.stop();
+        let all = 75 * FRAME;
+        assert_eq!(voiced(&tapes(&e, |t| voiced(t) >= all)), all, "samples of 1.5 seconds");
+    }
+}
+
+/// Each time someone looks at the clock, 0.7 seconds have gone by, and the
+/// microphone's packets of that time have been handed over: a computer that
+/// lets the one who looks wait just then.
+struct Stalls(Clocked, AtomicUsize);
+
+impl Devices for Stalls {
+    fn now(&self) -> f64 {
+        let n = self.1.load(SeqCst);
+        if lock(&self.0.to).is_some() && n < STALLED {
+            (n..n + 35).for_each(|i| self.0.hand_over(1, i, |_| 0.2));
+            self.1.store(n + 35, SeqCst);
+            self.0.passed(n + 35);
+        }
+        self.0.now()
+    }
+
+    fn listen(&self, wanted: Wanted, to: SyncSender<Caught>) -> Result<(Box<dyn Send>, Missing)> {
+        self.0.listen(wanted, to)
+    }
+}
+
+/// Packets, fewer than a side's queue holds.
+const STALLED: usize = 5 * 35;
+
+/// What came in time isn't taken for late because it was looked at late.
+#[test]
+fn a_computer_that_stalls_loses_nothing_that_was_there() {
     let e = Arc::new(Recorder::default());
-    // The other side sends nothing, so that all has to wait for it.
-    let d = Made { system: |_| f32::NAN, ..made() };
-    let t = Instant::now();
-    let (s, _) = listen(CALL, e.clone(), d);
-    let s = s.unwrap();
-    sleep(Duration::from_millis(1500));
-    let said = t.elapsed().as_secs_f64();
+    let d = Arc::new(Stalls(Clocked { now: Mutex::new(UP), to: Mutex::default() }, AtomicUsize::new(0)));
+    let s = Session::listen(CALL, Lang::ZhTw, e.clone(), d.clone()).unwrap();
+    while d.1.load(SeqCst) < STALLED {
+        sleep(TICK);
+    }
+    tapes(&e, both_began);
     s.stop();
-    let mic = lock(&e.0).iter().map(|t| lock(t).iter().filter(|v| **v > 0.1).count()).max().unwrap() as f64 / RATE;
-    assert!(mic > said - 0.15, "{mic} of {said} seconds");
+    let all = STALLED * FRAME;
+    assert_eq!(voiced(&tapes(&e, |t| voiced(t) >= all)), all, "samples of 3.5 seconds");
+}
+
+/// The second `open` returns only after the session was stopped.
+struct Late(Arc<Fake>, AtomicUsize, AtomicBool);
+
+impl Engine for Late {
+    fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {
+        if self.1.fetch_add(1, SeqCst) == 1 {
+            while !self.2.load(SeqCst) {
+                sleep(TICK);
+            }
+            sleep(Duration::from_millis(500));
+        }
+        self.0.open(lang)
+    }
+}
+
+/// What was said meanwhile isn't lost with it.
+#[test]
+fn a_side_that_is_still_opening_when_it_stops_is_written_down() {
+    let last = |speaker, text: &str| Line { speaker, lang: Lang::ZhTw, at: f64::INFINITY, what: What::Final(text.into(), Span { start: 0.0, end: 0.4 }) };
+    let e = Arc::new(Late(engine(vec![last(Speaker::Theirs, "請自我介紹"), last(Speaker::Mine, "好我叫小明")]), AtomicUsize::new(0), AtomicBool::new(false)));
+    let (s, _) = listen(CALL, e.clone(), made());
+    let s = s.unwrap();
+    sleep(Duration::from_millis(500));
+    e.2.store(true, SeqCst);
+    let got = s.stop();
+    let mut words = finals(&got);
+    words.sort_by_key(|w| w.0 == Speaker::Mine);
+    assert_eq!(words, [(Speaker::Theirs, "請自我介紹"), (Speaker::Mine, "好我叫小明")], "{got:?}");
+}
+
+/// While there is an echo the microphone's last pieces are held back: when it
+/// stops they are handed on too.
+#[test]
+fn what_is_held_back_is_not_lost_at_the_end() {
+    let (s, e, d) = clocked();
+    for i in 0..250 {
+        d.hand_over(0, i, talk);
+        d.hand_over(1, i, echo);
+        d.passed(i + 1);
+        // Not more at once than the queues hold.
+        tapes(&e, |t| both_began(t) && t.iter().all(|t| t.len() + 100 * FRAME > i * FRAME) || i < 100);
+    }
+    s.stop();
+    let tapes = tapes(&e, |t| t.iter().all(|t| t.len() == 250 * FRAME));
+    let quiet = tapes.iter().map(|t| loud(t, 4.0, 4.8)).fold(f32::MAX, f32::min);
+    assert!(quiet < 0.001, "no echo is left out, so nothing is held back: {quiet}");
+    assert_eq!([tapes[0].len(), tapes[1].len()], [250 * FRAME; 2], "samples of both sides");
 }
