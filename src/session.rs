@@ -53,6 +53,8 @@ const DROP: Duration = Duration::from_millis(1900);
 #[derive(Clone, Debug)]
 struct Words {
     settled: bool,
+    /// Settled by one that went on: that is all there was to say.
+    sure: bool,
     text: String,
     span: Span,
 }
@@ -60,7 +62,7 @@ struct Words {
 impl Words {
     /// `span` counts from `base`.
     fn new(settled: bool, text: &str, base: f64, span: Span) -> Words {
-        Words { settled, text: text.trim().into(), span: Span { start: base + span.start, end: base + span.end } }
+        Words { settled, sure: settled, text: text.trim().into(), span: Span { start: base + span.start, end: base + span.end } }
     }
 }
 
@@ -261,6 +263,9 @@ struct Cut {
 struct Sound {
     got: usize,
     heard: usize,
+    /// Engines that another took over from, of which nobody knows yet, or ever,
+    /// whether they got through their part of that.
+    owed: usize,
     /// What went wrong.
     why: Option<Why>,
 }
@@ -294,7 +299,7 @@ impl Cut {
     fn lost(&self) -> Option<Why> {
         let gone = self.get().map(|c| c.1.clone().unwrap_or_else(too_slow));
         let sound = lock(&self.sound);
-        if sound.heard >= sound.got { gone } else { sound.why.clone().or(gone).or_else(|| Some(unheard())) }
+        if sound.heard >= sound.got && sound.owed == 0 { gone } else { sound.why.clone().or(gone).or_else(|| Some(unheard())) }
     }
 }
 

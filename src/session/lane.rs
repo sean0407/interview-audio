@@ -147,6 +147,16 @@ struct Trial {
     words: Vec<(Instant, Words)>,
 }
 
+/// An engine that another took over from.
+struct Old {
+    last: Receiver<Vec<Heard>>,
+    since: Instant,
+    base: f64,
+    /// Its words are known up to there, and count up to there.
+    known: f64,
+    to: f64,
+}
+
 /// Where a new language takes over.
 enum Over {
     /// The old words from there on are void.
@@ -207,6 +217,8 @@ pub(super) struct Lane {
     broken: Option<Why>,
     /// The one for another language.
     next: Option<Coming>,
+    /// The last one that another took over from, until it has ended.
+    old: Option<Old>,
 
     recent: Recent,
     /// The settled sentences of the last seconds, and what isn't settled. The
@@ -242,6 +254,7 @@ impl Lane {
             first: None,
             broken: None,
             next: None,
+            old: None,
             recent: Recent::default(),
             said: VecDeque::new(),
             partial: None,
@@ -294,6 +307,7 @@ impl Lane {
             return self.cut.lost().map_or(Ok(false), Err);
         }
         self.change()?;
+        self.see_to_old();
         self.release(false);
         Ok(true)
     }
@@ -368,13 +382,18 @@ impl Lane {
     }
 
     fn hear(&mut self, heard: Vec<Heard>) {
-        for h in heard {
+        let mut heard = heard.into_iter().peekable();
+        while let Some(h) = heard.next() {
             match h {
                 Heard::Downloading => self.shared.out.send(Event::Downloading),
                 // It was, before it got here.
                 Heard::Ready => {}
                 Heard::Partial(text, span) => self.words(Instant::now(), Words::new(false, &text, self.base, span)),
-                Heard::Final(text, span) => self.words(Instant::now(), Words::new(true, &text, self.base, span)),
+                Heard::Final(text, span) => {
+                    // One right before it fails may have been under way.
+                    let sure = !matches!(heard.peek(), Some(Heard::Failed(_)));
+                    self.words(Instant::now(), Words { sure, ..Words::new(true, &text, self.base, span) });
+                }
                 Heard::Failed(why) => return self.breaks(why),
             }
         }
@@ -424,9 +443,9 @@ impl Lane {
         if self.speaker == Speaker::Theirs {
             lock(&self.shared.theirs).said(&words);
         }
-        let Words { settled, text, span } = words;
+        let Words { settled, sure, text, span } = words;
         let speaker = self.speaker;
-        if settled {
+        if sure {
             self.cut.heard(self.base, span.end);
         }
         if text.is_empty() {
@@ -669,10 +688,6 @@ impl Lane {
         };
         if lang != self.lang {
             self.release(true);
-            if let Some(old) = &self.now {
-                // Its words stay up to there.
-                self.cut.heard(self.base, from.min(old.fed as f64 / RATE));
-            }
             if self.speaker == Speaker::Theirs {
                 lock(&self.shared.theirs).again(lang, from);
             }
@@ -685,9 +700,40 @@ impl Lane {
         (self.first, self.broken, self.partial) = (None, None, None);
         self.had = counts + if self.said.iter().any(|s| s.end == counts) { SAME } else { EDGE };
         self.writes = self.now.is_none().then(|| (self.secs(), Instant::now()));
+        if let Some(old) = self.now.take() {
+            self.let_go(old, counts);
+        }
         (self.lang, self.base, self.from, self.floor) = (lang, trial.base, counts, counts);
         for (at, words) in trial.words {
             self.words(at, words);
+        }
+    }
+
+    /// Another took over from it, and has all words from `to` on. Whether it got
+    /// through the sound until there only `finish` tells, which nobody waits for.
+    fn let_go(&mut self, old: Ear, to: f64) {
+        let mut sound = lock(&self.cut.sound);
+        if sound.heard >= (to * RATE).round() as usize {
+            return;
+        }
+        sound.owed += 1;
+        drop(sound);
+        self.cut.heard(self.base, to);
+        self.old = Some(Old { last: old.finish(&self.recent), since: Instant::now(), base: self.base, known: self.floor, to });
+    }
+
+    /// Whether the old one has ended, and well. Words that come only now are too
+    /// late to be put in order: they are missing.
+    fn see_to_old(&mut self) {
+        let Some(old) = self.old.take() else { return };
+        let missing = |h: &Heard| match h {
+            Heard::Final(text, span) => !text.trim().is_empty() && old.base + span.start >= old.known && old.base + span.start < old.to - EDGE,
+            h => matches!(h, Heard::Failed(_)),
+        };
+        match old.last.try_recv() {
+            Ok(heard) if !heard.iter().any(missing) => lock(&self.cut.sound).owed -= 1,
+            Err(TryRecvError::Empty) if old.since.elapsed() < LAST_WORDS => self.old = Some(old),
+            _ => {}
         }
     }
 
@@ -720,6 +766,11 @@ impl Lane {
         }
         if let Some(from) = through {
             self.cut.heard(from, self.secs());
+        }
+        self.see_to_old();
+        while self.old.is_some() && !self.too_late(since) {
+            sleep(TICK / 4);
+            self.see_to_old();
         }
     }
 
@@ -780,6 +831,9 @@ impl Lane {
                 Heard::Partial(text, span) => trial.hear(false, &text, span),
                 Heard::Final(text, span) => trial.hear(true, &text, span),
                 Heard::Failed(why) => {
+                    if let Some((_, last)) = trial.words.last_mut() {
+                        last.sure = false;
+                    }
                     self.breaks(why);
                     through = None;
                 }
