@@ -67,12 +67,12 @@ mod library {
     const ARCHIVE: &str = "895a0160132486804490370626028fc97eac9c2fa3fcf6284b838ebbe4d15050";
     const FILES: [(&str, &str); 7] = [
         ("onnxruntime.dll", "7f66f939a881baf4f46a2216496798edf4a1429878b646d12674aa62f27d8a25"),
-        ("onnxruntime.lib", "?"),
+        ("onnxruntime.lib", "b9fc3cd678257d88a111b0773ede4bfceaf0fe95daab4379f2b2b37348a68781"),
         ("onnxruntime_providers_shared.dll", "551d0e1fe4c227d8542314ba718d52f4379e0c7bfe729a37c59833a884e27b4d"),
         ("sherpa-onnx-c-api.dll", "31e8f5556639c8688dee865499f7684f40751bf4b7ffbc506bfdd5d1181991e4"),
-        ("sherpa-onnx-c-api.lib", "?"),
+        ("sherpa-onnx-c-api.lib", "083bfed40e39b9ba9809c74a0d37101af0727875135624e3af8495a39e333cba"),
         ("sherpa-onnx-cxx-api.dll", "2d5fe0c4ce08d9ef5d605580fa59d0a0bc0cb1b504ab1b65d50b2ab3efe98cee"),
-        ("sherpa-onnx-cxx-api.lib", "?"),
+        ("sherpa-onnx-cxx-api.lib", "d825e3b737d0a81a63495c6373d998268c3a3af5d7b0fc5abeb97add789ab6f9"),
     ];
 
     pub fn check() -> Result<(), String> {

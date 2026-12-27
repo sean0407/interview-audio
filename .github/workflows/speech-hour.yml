@@ -1,0 +1,31 @@
+# An hour of made-up talk on both sides through the engine for Windows, at its
+# own speed: tests/hour. By hand, or when this file changes on the branch it is
+# made on. No secrets.
+name: An hour of talk
+on:
+  workflow_dispatch:
+  push:
+    branches: [swarm/W2]
+    paths: [.github/workflows/speech-hour.yml]
+permissions:
+  contents: read
+concurrency:
+  group: speech-hour
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 110
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/windows-engine
+      # A short one first: what is wrong at once needn't take an hour.
+      - run: SPEECH_MINUTES=6 cargo test --locked --features local --test x_asr an_hour_of_talk -- --ignored --nocapture
+      - run: cargo test --locked --features local --test x_asr an_hour_of_talk -- --ignored --nocapture 2>&1 | tee hour.txt
+      - if: always()
+        run: grep -E "^(block|memory|test )" hour.txt >> "$GITHUB_STEP_SUMMARY"

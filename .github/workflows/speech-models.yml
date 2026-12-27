@@ -1,6 +1,7 @@
-# Measures speech models on Windows, see bench/windows/README.md. Only by hand,
-# or when the measuring changes on the branch it is made on. No secrets. The
-# speech is made up on the spot; what is kept of it is gone after a day.
+# Measures the engine for Windows and another speech model on the same made-up
+# speech, see bench/windows/README.md. Only by hand, or when the measuring
+# changes on the branch it is made on. No secrets. The speech is gone after a
+# day.
 name: Speech models
 on:
   workflow_dispatch:
@@ -11,6 +12,7 @@ on:
       - bench/windows/measure.py
       - bench/windows/clips.tsv
       - bench/windows/requirements.txt
+      - examples/write_down.rs
 permissions:
   contents: read
 concurrency:
@@ -23,39 +25,17 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      PYTHONUTF8: "1"
-      RELEASES: https://github.com/k2-fsa/sherpa-onnx/releases/download
-      VOICE: kokoro-multi-lang-v1_1
-      X_ASR: sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05
-      QWEN: sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
+      - uses: ./.github/actions/windows-engine
       - run: python bench/windows/measure.py check
-      - run: "pip install --require-hashes --only-binary=:all: -r bench/windows/requirements.txt"
-      # The hashes are the ones GitHub shows for these files.
-      - name: Fetch the models
-        run: |
-          fetch() {
-            curl -fsSL --retry 3 -o "$2.tar.bz2" "$RELEASES/$1/$2.tar.bz2"
-            sha256sum "$2.tar.bz2"
-            echo "$3 *$2.tar.bz2" | sha256sum -c
-            tar xjf "$2.tar.bz2"
-          }
-          fetch tts-models "$VOICE" 6875844c082121da6e448dcb1e7f22f579042589e48611907a7d4913e88bed62
-          fetch asr-models "$X_ASR" fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74
-          fetch asr-models "$QWEN" 393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96
-      - run: python bench/windows/measure.py make "$VOICE" sounds
+      - run: bash bench/windows/fetch.sh qwen
       - run: powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors"
-      - run: python bench/windows/measure.py hear x-asr "$X_ASR" sounds x-asr.tsv | tee -a "$GITHUB_STEP_SUMMARY"
-      - run: python bench/windows/measure.py hear qwen "$QWEN" sounds qwen.tsv | tee -a "$GITHUB_STEP_SUMMARY"
-      - run: python bench/windows/measure.py report sounds x-asr.tsv qwen.tsv | tee -a "$GITHUB_STEP_SUMMARY"
-      - run: cat sounds/list.tsv x-asr.tsv qwen.tsv
+      - run: '"$WRITE_DOWN" sounds engine.tsv "$SPEECH_MODEL"'
+      - run: python bench/windows/measure.py hear fetched/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25 sounds qwen.tsv | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: python bench/windows/measure.py report sounds engine.tsv qwen.tsv | tee -a "$GITHUB_STEP_SUMMARY"
       # For a Mac to write down the very same sounds.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -63,7 +43,7 @@ jobs:
           path: |
             sounds/*.wav
             sounds/list.tsv
-            x-asr.tsv
+            engine.tsv
             qwen.tsv
           retention-days: 1
           compression-level: 9
