@@ -1,0 +1,27 @@
+name: Try
+on:
+  push:
+    branches: [swarm/W2]
+    paths: [.github/workflows/w2-try.yml, bench/windows/try_silence.py]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: "pip install --require-hashes --only-binary=:all: -r bench/windows/requirements.txt"
+      - run: bash bench/windows/fetch.sh x-asr kokoro
+      - run: python bench/windows/measure.py make fetched/kokoro-multi-lang-v1_1 sounds
+      - run: python bench/windows/try_silence.py fetched/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05 sounds
