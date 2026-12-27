@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use super::{Cut, LAST_WORDS, QUEUE, RATE, Shared, TICK, Words, lock, spawn, too_long, too_slow};
+use super::{Cut, LAST_WORDS, QUEUE, RATE, Shared, TICK, Words, lock, spawn, too_slow};
 use crate::{Engine, Event, Heard, Hearing, Lang, Result, Span, Speaker, Why};
 
 /// Seconds that are heard again in a new language, and that a `Hearing` takes
@@ -591,7 +591,7 @@ impl Lane {
             return Ok(None);
         }
         if c.alive.elapsed() >= self.engine.load_timeout() {
-            return Err(too_long());
+            return Err(Why::Failed("the transcriber took too long to load".into()));
         }
         Ok(Some(c))
     }

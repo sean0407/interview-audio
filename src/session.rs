@@ -294,7 +294,7 @@ impl Cut {
     fn lost(&self) -> Option<Why> {
         let gone = self.get().map(|c| c.1.clone().unwrap_or_else(too_slow));
         let sound = lock(&self.sound);
-        if sound.heard >= sound.got { gone } else { sound.why.clone().or(gone).or_else(|| Some(too_long())) }
+        if sound.heard >= sound.got { gone } else { sound.why.clone().or(gone).or_else(|| Some(unheard())) }
     }
 }
 
@@ -347,8 +347,9 @@ impl Sink {
     }
 }
 
-fn too_long() -> Why {
-    Why::Failed("the transcriber took too long to load".into())
+/// Nothing else is known to be wrong.
+fn unheard() -> Why {
+    Why::Failed("some of the sound was never written down".into())
 }
 
 fn too_slow() -> Why {
