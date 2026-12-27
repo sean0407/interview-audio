@@ -52,6 +52,10 @@ pub enum What {
     /// This many partials at once.
     Flood(usize),
     Fail(Why),
+    /// This many finals at once, "final 0" and on, one after the other.
+    Finals(usize),
+    /// This many sentences, each a partial and then its final.
+    Turns(usize),
     /// `push` returns an error from here on.
     Overrun,
 }
@@ -86,6 +90,9 @@ pub struct Ear {
     pub from: f64,
     pub to: f64,
     pub samples: usize,
+    /// It got sound that isn't the [`voice`] of its side at that time, nor
+    /// silence: scaled, filtered or moved.
+    pub altered: bool,
     pub finished: bool,
     pub dropped: bool,
 }
@@ -162,7 +169,7 @@ impl Engine for Fake {
             anyhow::bail!("open refused");
         }
         let id = state.ears.len();
-        state.ears.push(Ear { lang, speaker: None, from: 0.0, to: 0.0, samples: 0, finished: false, dropped: false });
+        state.ears.push(Ear { lang, speaker: None, from: 0.0, to: 0.0, samples: 0, altered: false, finished: false, dropped: false });
         drop(state);
         Ok(Box::new(Listening {
             script: self.script.clone(),
@@ -229,6 +236,18 @@ impl Listening {
                     let s = own(Span { start: at - 0.1, end: at });
                     out.extend((0..n).map(|i| Heard::Partial(format!("flood {i}"), s)));
                 }
+                What::Finals(n) | What::Turns(n) => {
+                    let turns = matches!(self.script.lines[i].what, What::Turns(_));
+                    let each = 0.1 / n as f64;
+                    for i in 0..n {
+                        let a = at - 0.1 + i as f64 * each;
+                        let s = own(Span { start: a, end: a + each });
+                        if turns {
+                            out.push(Heard::Partial(format!("part {i}"), s));
+                        }
+                        out.push(Heard::Final(format!("final {i}"), s));
+                    }
+                }
                 What::Fail(why) => out.push(Heard::Failed(why)),
                 _ => {}
             }
@@ -249,6 +268,14 @@ impl Hearing for Listening {
                 let (speaker, t) = read(samples[i]);
                 ear.speaker = Some(speaker);
                 ear.from = (t - (ear.samples + i) as f64 / RATE).max(0.0);
+            }
+            if let Some(speaker) = ear.speaker {
+                let level = if speaker == Speaker::Theirs { THEIRS } else { MINE };
+                let start = ear.from + ear.samples as f64 / RATE;
+                ear.altered |= samples.iter().enumerate().any(|(i, v)| {
+                    let meant = level * (1.0 + (start + i as f64 / RATE) / 1000.0);
+                    *v != 0.0 && (*v as f64 - meant).abs() > meant * 1e-5
+                });
             }
             ear.samples += samples.len();
             ear.to = ear.from + ear.samples as f64 / RATE;

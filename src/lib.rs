@@ -45,8 +45,9 @@ pub enum Event {
     Partial { speaker: Speaker, text: String, span: Span },
     /// Does not change any more; in order of time for each speaker.
     Final { speaker: Speaker, text: String, span: Span },
-    /// This side has changed to the new language.
-    Lang(Speaker, Lang),
+    /// This side has changed to the new language. Its earlier text that starts
+    /// at `from` or later is void, and comes again in the new one.
+    Lang { speaker: Speaker, lang: Lang, from: f64 },
     /// This side has stopped; the other goes on.
     Lost { speaker: Speaker, why: Why },
     /// The last event.
@@ -77,6 +78,7 @@ pub struct Session {
 }
 
 impl Session {
+    /// An error if neither side can be opened; one that can't is `Lost`.
     pub fn start(input: Input, lang: Lang, engine: Arc<dyn Engine>) -> Result<Session> {
         session::Session::start(input, lang, engine).map(|inner| Session { inner })
     }
