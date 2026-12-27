@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use crate::{Result, Why};
 
+pub(crate) mod kept;
 #[cfg(test)]
 mod tests;
 
