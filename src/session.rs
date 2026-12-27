@@ -37,7 +37,7 @@ const OPEN: Duration = Duration::from_secs(5);
 const CLOSE: Duration = Duration::from_millis(1900);
 const LAST_WORDS: Duration = Duration::from_millis(1700);
 
-/// Text on the shared timeline; `settled`: a `Final`.
+/// Text on the shared timeline; `settled`: a `Final`, which may be empty.
 #[derive(Clone, Debug)]
 struct Words {
     settled: bool,

@@ -37,7 +37,8 @@ impl Outbox {
         let mut q = lock(&self.queue);
         let side = match &event {
             Event::Ready(s) => Some(*s),
-            Event::Partial { speaker, .. } | Event::Final { speaker, .. } | Event::Lang { speaker, .. } | Event::Lost { speaker, .. } => Some(*speaker),
+            Event::Partial { speaker, .. } | Event::Final { speaker, .. } | Event::Lost { speaker, .. } => Some(*speaker),
+            Event::Lang { speaker, .. } | Event::LangFailed { speaker, .. } => Some(*speaker),
             Event::Downloading | Event::Stopped => None,
         };
         if q.closed || side.is_some_and(|s| q.lost.contains(&s)) {
@@ -52,7 +53,11 @@ impl Outbox {
         let numbered = (q.count, event);
         if matches!(numbered.1, Event::Partial { .. }) { q.partials.push_back(numbered) } else { q.others.push_back(numbered) }
         if q.partials.len() + q.others.len() > WAITING && q.partials.pop_front().is_none() {
-            let old = q.others.iter().position(|e| !matches!(e.1, Event::Lost { .. } | Event::Stopped));
+            let ends = |e: &Event| matches!(e, Event::Lost { .. } | Event::Stopped);
+            let answers = |e: &Event| matches!(e, Event::Lang { .. } | Event::LangFailed { .. });
+            let old = q.others.iter().position(|e| !ends(&e.1) && !answers(&e.1));
+            // Only answers left: someone asks and asks, and never looks.
+            let old = old.or_else(|| q.others.iter().position(|e| !ends(&e.1)));
             old.and_then(|i| q.others.remove(i));
         }
         self.more.notify_one();

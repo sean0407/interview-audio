@@ -7,6 +7,7 @@ use crate::engine::{Fake, Line, Model, Script, What, fake, voice};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Odd {
+    None,
     /// The first `open` never returns (as far as the test lasts).
     Opens,
     /// `poll` panics for the computer's side.
@@ -138,6 +139,70 @@ fn a_language_asked_for_before_the_first_is_ready() {
         assert_eq!(got.iter().filter(|e| matches!(e, Event::Lang { .. })).count(), if works { 2 } else { 0 }, "{got:?}");
         assert!(!got.iter().any(|e| matches!(e, Event::Lost { .. })), "{got:?}");
     }
+}
+
+/// The first language turns out not to be had, but the other one is on its way.
+#[test]
+fn the_other_language_takes_over_from_a_broken_first_one() {
+    for works in [true, false] {
+        let zh = Model { ready_after: Duration::from_millis(300), broken: Some(Why::NoModel), ..Model::default() };
+        let en = Model { ready_after: Duration::from_millis(900), broken: (!works).then_some(Why::NoModel), ..Model::default() };
+        let input = Input::Samples { theirs: vec![], mine: vec![], realtime: true };
+        let s = Session::start(input, Lang::ZhTw, fake(Script { zh, en, ..Script::default() })).unwrap();
+        s.set_lang(Lang::EnUs);
+        let got = events(s, 1.6);
+        let count = |f: fn(&Event) -> bool| got.iter().filter(|e| f(e)).count();
+        let (langs, failures) = (count(|e| matches!(e, Event::Lang { .. })), count(|e| matches!(e, Event::LangFailed { .. })));
+        let lost = count(|e| matches!(e, Event::Lost { .. }));
+        assert_eq!((langs, failures, lost), if works { (2, 0, 0) } else { (0, 2, 2) }, "{got:?}");
+    }
+}
+
+#[test]
+fn back_to_the_first_language_before_it_is_ready_opens_nothing_again() {
+    let slow = Model { ready_after: Duration::from_millis(900), ..Model::default() };
+    let engine = fake(Script { zh: slow.clone(), en: slow, ..Script::default() });
+    let input = Input::Samples { theirs: vec![], mine: vec![], realtime: true };
+    let s = Session::start(input, Lang::ZhTw, engine.clone()).unwrap();
+    s.set_lang(Lang::EnUs);
+    sleep(Duration::from_millis(300));
+    s.set_lang(Lang::ZhTw);
+    let got = events(s, 1.5);
+    assert_eq!(engine.opens(), 4, "each language once a side");
+    let answers: Vec<_> = got.iter().filter(|e| matches!(e, Event::Lang { .. } | Event::LangFailed { .. })).collect();
+    assert!(answers.len() == 2 && answers.iter().all(|e| matches!(e, Event::Lang { lang: Lang::ZhTw, .. })), "{got:?}");
+    assert_eq!(got.iter().filter(|e| matches!(e, Event::Ready(_))).count(), 2, "{got:?}");
+}
+
+/// Its partial still waited to be compared: nothing was sent, nothing to clear.
+#[test]
+fn a_blank_final_takes_its_waiting_partial_along() {
+    let partial = Line { what: What::Partial("呃".into(), Span { start: 0.3, end: 0.9 }), ..mine(1.0, "", 0.0, 0.0) };
+    let s = begin(Odd::None, vec![partial, mine(1.3, " ", 0.3, 1.2)]);
+    let got = events(s, 3.0);
+    assert!(!got.iter().any(|e| matches!(e, Event::Partial { .. } | Event::Final { .. })), "{got:?}");
+}
+
+#[test]
+fn answers_are_kept_but_not_without_end() {
+    let out = Outbox::default();
+    let answer = Event::LangFailed { speaker: Speaker::Mine, lang: Lang::EnUs };
+    let word = |i| Event::Final { speaker: Speaker::Mine, text: format!("{i}"), span: Span { start: 0.0, end: 0.0 } };
+    out.send(answer.clone());
+    (0..20_000).for_each(|i| out.send(word(i)));
+    (0..20_000).for_each(|_| out.send(answer.clone()));
+    out.send(Event::Lost { speaker: Speaker::Mine, why: Why::NoDevice });
+    out.send(Event::Stopped);
+    let (to, from) = channel();
+    let (tx, rx) = sync_channel(20_000);
+    std::thread::spawn(move || {
+        out.pump(tx);
+        let _ = to.send(());
+    });
+    from.recv_timeout(Duration::from_secs(5)).expect("it ends");
+    let got: Vec<_> = rx.iter().collect();
+    assert!(got.len() <= 10_000, "{}", got.len());
+    assert!(matches!(got[got.len() - 2..], [Event::Lost { .. }, Event::Stopped]));
 }
 
 #[test]

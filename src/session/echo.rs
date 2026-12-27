@@ -42,6 +42,9 @@ impl Theirs {
             return;
         }
         self.partial = None;
+        if words.text.is_empty() {
+            return;
+        }
         self.finals.push_back(words.clone());
         if self.finals.len() > KEPT {
             self.finals.pop_front();

@@ -45,11 +45,22 @@ impl Recent {
     }
 }
 
-/// The engine that is to take over.
-enum Next {
-    None,
-    Opening(Lang, Receiver<Result<Box<dyn Hearing>>>),
-    Loading(Lang, Box<dyn Hearing>),
+/// An engine that isn't ready yet.
+struct Coming {
+    lang: Lang,
+    stage: Stage,
+}
+
+enum Stage {
+    Opening(Receiver<Result<Box<dyn Hearing>>>),
+    Loading(Box<dyn Hearing>),
+}
+
+/// How it goes with one.
+enum Step {
+    Waits(Coming),
+    Ready(Box<dyn Hearing>),
+    Failed(Why),
 }
 
 pub(super) struct Lane {
@@ -67,10 +78,14 @@ pub(super) struct Lane {
     target: Lang,
     /// The last wish that was seen.
     asked: u64,
-    /// None until the first is ready; its first sample is at `base` seconds.
+    /// None until one is ready; its first sample is at `base` seconds.
     now: Option<Box<dyn Hearing>>,
     base: f64,
-    next: Next,
+    /// The one for `lang` until then, or why there is none.
+    first: Option<Coming>,
+    broken: Option<Why>,
+    /// The one for another language.
+    next: Option<Coming>,
 
     recent: Recent,
     /// The settled sentences of the last seconds. The next words are not
@@ -79,6 +94,8 @@ pub(super) struct Lane {
     floor: f64,
     /// The microphone's words that may be an echo, and since when.
     held: VecDeque<(Instant, Words)>,
+    /// The caller has a partial that nothing has replaced yet.
+    shown: bool,
 }
 
 fn failed(e: anyhow::Error) -> Why {
@@ -99,11 +116,14 @@ impl Lane {
             asked: 0,
             now: None,
             base: 0.0,
-            next: Next::None,
+            first: None,
+            broken: None,
+            next: None,
             recent: Recent::default(),
             said: VecDeque::new(),
             floor: 0.0,
             held: VecDeque::new(),
+            shown: false,
         }
     }
 
@@ -123,6 +143,7 @@ impl Lane {
     }
 
     fn run(&mut self) -> Result<(), Why> {
+        self.first = Some(self.open(self.lang));
         loop {
             let more = self.take_sound()?;
             if self.unwanted() {
@@ -194,13 +215,19 @@ impl Lane {
     fn words(&mut self, settled: bool, text: &str, span: Span) {
         let text = text.trim();
         if text.is_empty() {
-            return;
+            if !settled {
+                return;
+            }
+            // It came to nothing: its partials that still wait go too.
+            while self.held.back().is_some_and(|(_, w)| !w.settled) {
+                self.held.pop_back();
+            }
         }
         // Whatever the engine says: in order, and not later than the sound.
         let now = self.secs();
         let start = (self.base + span.start).max(self.floor).min(now);
         let span = Span { start, end: (self.base + span.end).max(start).min(now) };
-        if settled {
+        if settled && !text.is_empty() {
             self.floor = span.end;
             self.said.push_back(span);
             while self.said.front().is_some_and(|s| s.end < now - AGAIN) {
@@ -215,12 +242,20 @@ impl Lane {
         }
     }
 
-    fn send(&self, words: Words) {
+    /// An empty text only clears the partial that the caller still has.
+    fn send(&mut self, words: Words) {
         if self.speaker == Speaker::Theirs {
             lock(&self.shared.theirs).said(&words);
         }
         let Words { settled, text, span } = words;
         let speaker = self.speaker;
+        if text.is_empty() {
+            if std::mem::take(&mut self.shown) {
+                self.shared.out.send(Event::Partial { speaker, text, span });
+            }
+            return;
+        }
+        self.shown = !settled;
         self.shared.out.send(if settled { Event::Final { speaker, text, span } } else { Event::Partial { speaker, text, span } });
     }
 
@@ -229,90 +264,118 @@ impl Lane {
     fn release(&mut self, all: bool) {
         let last = all || self.shared.ending.get().is_some_and(|e| e.0.elapsed() >= LAST_WORDS);
         while let Some((since, words)) = self.held.front() {
-            let clear = lock(&self.shared.theirs).echo(words, self.lang);
+            let clear = if words.text.is_empty() { Some(false) } else { lock(&self.shared.theirs).echo(words, self.lang) };
             let late = last || since.elapsed() >= WAIT || self.held.len() > HELD;
             let Some(echo) = clear.or(late.then_some(false)) else { return };
-            if let Some((_, words)) = self.held.pop_front()
-                && !echo
-            {
+            if let Some((_, mut words)) = self.held.pop_front() {
+                if echo {
+                    words.text.clear();
+                }
                 self.send(words);
             }
         }
     }
 
-    /// One step towards the language it should be in; at first, that is any.
+    /// One step towards the language it should be in.
     fn change(&mut self) -> Result<(), Why> {
         let (asked, lang) = *lock(&self.shared.want);
-        if asked != self.asked {
+        let new = asked != self.asked;
+        if new {
             (self.asked, self.target) = (asked, lang);
         }
-        match std::mem::replace(&mut self.next, Next::None) {
-            Next::None => {
-                if self.now.is_none() || self.target != self.lang {
-                    self.open();
-                }
+        if self.target == self.lang
+            && let Some(why) = self.broken.take()
+        {
+            return Err(why);
+        }
+        if new && lang == self.lang {
+            self.shared.out.send(Event::Lang { speaker: self.speaker, lang, from: self.secs() });
+        }
+
+        if let Some(first) = self.first.take() {
+            match self.step(first) {
+                Step::Waits(c) => self.first = Some(c),
+                Step::Ready(h) => self.take_over(self.lang, h)?,
+                // The other language may still work.
+                Step::Failed(why) => self.broken = Some(why),
             }
-            // It can't be called off: whether it is still wanted shows later.
-            Next::Opening(lang, opening) => match opening.try_recv() {
-                Err(TryRecvError::Empty) => self.next = Next::Opening(lang, opening),
+        }
+
+        let next = match self.next.take() {
+            // `open` can't be called off, and may still be of use.
+            Some(c) if c.lang == self.target || matches!(c.stage, Stage::Opening(_)) => c,
+            _ if self.target == self.lang => return Ok(()),
+            _ => self.open(self.target),
+        };
+        let lang = next.lang;
+        let failed = match self.step(next) {
+            Step::Waits(c) => {
+                self.next = Some(c);
+                false
+            }
+            Step::Ready(h) => self.take_over(lang, h).is_err(),
+            Step::Failed(_) => true,
+        };
+        if failed && lang == self.target {
+            self.target = self.lang;
+            self.shared.out.send(Event::LangFailed { speaker: self.speaker, lang });
+        }
+        Ok(())
+    }
+
+    fn open(&self, lang: Lang) -> Coming {
+        let (tx, opening) = channel();
+        let engine = self.engine.clone();
+        // If it can't start, `opening` is disconnected.
+        let _ = spawn("opening", move || {
+            let _ = tx.send(engine.open(lang));
+        });
+        Coming { lang, stage: Stage::Opening(opening) }
+    }
+
+    fn step(&mut self, c: Coming) -> Step {
+        let lang = c.lang;
+        match c.stage {
+            Stage::Opening(opening) => match opening.try_recv() {
+                Err(TryRecvError::Empty) => Step::Waits(Coming { lang, stage: Stage::Opening(opening) }),
+                Err(TryRecvError::Disconnected) => Step::Failed(Why::Failed("the transcriber crashed".into())),
+                Ok(Err(e)) => Step::Failed(failed(e)),
                 Ok(Ok(h)) => {
                     if let Some(opened) = self.opened.take() {
                         let _ = opened.send(Ok(()));
                     }
-                    self.next = Next::Loading(lang, h);
+                    Step::Waits(Coming { lang, stage: Stage::Loading(h) })
                 }
-                Ok(Err(e)) => self.stay(lang, failed(e))?,
-                Err(TryRecvError::Disconnected) => self.stay(lang, Why::Failed("the transcriber crashed".into()))?,
             },
-            Next::Loading(lang, _) if lang != self.target => {}
-            Next::Loading(lang, mut h) => {
+            Stage::Loading(mut h) => {
                 let mut ready = false;
                 for heard in h.poll() {
                     match heard {
                         Heard::Downloading => self.shared.out.send(Event::Downloading),
                         Heard::Ready => ready = true,
-                        Heard::Failed(why) => return self.stay(lang, why),
+                        Heard::Failed(why) => return Step::Failed(why),
                         // It got no sound yet.
                         Heard::Partial(..) | Heard::Final(..) => {}
                     }
                 }
-                if !ready {
-                    self.next = Next::Loading(lang, h);
-                    return Ok(());
-                }
-                let first = self.now.is_none();
-                self.take_over(lang, h)?;
-                if first && self.now.is_some() {
-                    self.shared.out.send(Event::Ready(self.speaker));
-                }
+                if ready { Step::Ready(h) } else { Step::Waits(Coming { lang, stage: Stage::Loading(h) }) }
             }
         }
-        Ok(())
     }
 
-    fn open(&mut self) {
-        let (tx, opening) = channel();
-        let (engine, lang) = (self.engine.clone(), self.target);
-        // If it can't start, `opening` is disconnected.
-        let _ = spawn("opening", move || {
-            let _ = tx.send(engine.open(lang));
-        });
-        self.next = Next::Opening(lang, opening);
-    }
-
-    /// `lang` is not to be had: go on as before, unless that was the only one.
-    fn stay(&mut self, lang: Lang, why: Why) -> Result<(), Why> {
-        if lang == self.lang {
-            return Err(why);
-        }
-        if self.target == lang {
-            self.target = self.lang;
+    /// `h` is ready.
+    fn take_over(&mut self, lang: Lang, h: Box<dyn Hearing>) -> Result<(), Why> {
+        let silent = self.now.is_none();
+        self.hand_over(lang, h)?;
+        if silent {
+            self.shared.out.send(Event::Ready(self.speaker));
         }
         Ok(())
     }
 
-    /// `h` hears the last seconds, and goes on from there.
-    fn take_over(&mut self, lang: Lang, mut h: Box<dyn Hearing>) -> Result<(), Why> {
+    /// `h` hears the last seconds and goes on from there. If it can't, nothing
+    /// has changed.
+    fn hand_over(&mut self, lang: Lang, mut h: Box<dyn Hearing>) -> Result<(), Why> {
         let mut from = self.recent.first() as f64 / RATE;
         // Not in the middle of a sentence.
         if let Some(s) = self.said.iter().find(|s| s.start < from && from < s.end) {
@@ -320,10 +383,8 @@ impl Lane {
         }
         let sample = ((from * RATE).round() as usize).clamp(self.recent.first(), self.recent.total);
         let sound = self.recent.since(sample);
-        if !sound.is_empty()
-            && let Err(e) = h.push(&sound)
-        {
-            return self.stay(lang, failed(e));
+        if !sound.is_empty() {
+            h.push(&sound).map_err(failed)?;
         }
         if lang != self.lang {
             // The old words before `from` stay, the others are void.
@@ -334,7 +395,9 @@ impl Lane {
                 lock(&self.shared.theirs).again(lang, from);
             }
             self.shared.out.send(Event::Lang { speaker: self.speaker, lang, from });
+            self.shown = false;
         }
+        (self.first, self.broken) = (None, None);
         (self.now, self.base, self.lang, self.floor) = (Some(h), sample as f64 / RATE, lang, from);
         Ok(())
     }
@@ -342,10 +405,12 @@ impl Lane {
     /// The sound is over: the last words.
     fn finish(&mut self) -> Result<(), Why> {
         // One that isn't ready yet may still make something of what there is.
-        if let Next::Loading(lang, h) = std::mem::replace(&mut self.next, Next::None)
-            && self.now.is_none()
-        {
-            self.take_over(lang, h)?;
+        for c in [self.next.take(), self.first.take()].into_iter().flatten() {
+            if self.now.is_none()
+                && let Stage::Loading(h) = c.stage
+            {
+                let _ = self.hand_over(c.lang, h);
+            }
         }
         if let Some(now) = self.now.take() {
             let heard = now.finish();
