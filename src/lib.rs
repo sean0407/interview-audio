@@ -41,13 +41,19 @@ pub enum Event {
     /// The speech model is being fetched.
     Downloading,
     Ready(Speaker),
-    /// Replaced by the next `Partial` or `Final` of the same speaker.
+    /// Replaced by the next `Partial` or `Final` of the same speaker. One with
+    /// no text clears what was sent and won't be settled: an echo after all, or
+    /// a blank `Final`.
     Partial { speaker: Speaker, text: String, span: Span },
     /// Does not change any more; in order of time for each speaker.
     Final { speaker: Speaker, text: String, span: Span },
     /// This side has changed to the new language. Its earlier text that starts
     /// at `from` or later is void, and comes again in the new one.
     Lang { speaker: Speaker, lang: Lang, from: f64 },
+    /// This side could not change to `lang`, and goes on as it was. After
+    /// `set_lang` each side gets this or `Lang`, unless a later `set_lang`
+    /// took its place, the side is lost or the session stopped.
+    LangFailed { speaker: Speaker, lang: Lang },
     /// This side has stopped; the other goes on.
     Lost { speaker: Speaker, why: Why },
     /// The last event.
