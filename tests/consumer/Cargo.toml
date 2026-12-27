@@ -1,0 +1,13 @@
+# The smallest app that uses the crate from outside, as the interviewers' one
+# does: only what is public. tests/consumer.rs builds and runs it.
+[package]
+name = "consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+interview-audio = { path = "../.." }
+
+# Not part of anything around it.
+[workspace]

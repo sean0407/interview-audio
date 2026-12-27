@@ -32,7 +32,8 @@ enum Odd {
     Lags(u64),
     /// `push` waits for the computer's side, though it mustn't.
     Pushes,
-    /// `push` takes 10 seconds of sound and no more.
+    /// It isn't ready before all the sound has come, says nothing more until the
+    /// test lets it, and takes no sound once it has to finish.
     Refuses,
 }
 
@@ -59,6 +60,7 @@ struct Ear {
     /// It is the computer's side.
     theirs: bool,
     samples: usize,
+    polls: usize,
     /// What it doesn't say yet.
     kept: VecDeque<(Instant, Heard)>,
     state: Arc<State>,
@@ -73,7 +75,7 @@ impl Engine for Engines {
         if self.2.opens.fetch_add(1, SeqCst) == 0 && self.1 == Odd::Opens {
             sleep(Duration::from_secs(20));
         }
-        Ok(Box::new(Ear { hearing: self.0.open(lang)?, lang, odd: self.1, theirs: false, samples: 0, kept: VecDeque::new(), state: self.2.clone() }))
+        Ok(Box::new(Ear { hearing: self.0.open(lang)?, lang, odd: self.1, theirs: false, samples: 0, polls: 0, kept: VecDeque::new(), state: self.2.clone() }))
     }
 }
 
@@ -87,7 +89,7 @@ impl Hearing for Ear {
             self.state.english.store(true, SeqCst);
         }
         self.samples += samples.len();
-        if self.odd == Odd::Refuses && self.samples > 10 * RATE as usize {
+        if self.odd == Odd::Refuses && std::thread::current().name() == Some("finishing") {
             bail!("on purpose");
         }
         self.hearing.push(samples)
@@ -97,7 +99,15 @@ impl Hearing for Ear {
         let zh = self.lang == Lang::ZhTw;
         assert!(!(self.theirs && self.odd == Odd::Panics), "on purpose");
         assert!(!(zh && self.odd == Odd::Breaks && self.state.english.load(SeqCst)), "on purpose");
-        let all = matches!(self.odd, Odd::Loads | Odd::Fails);
+        self.polls += 1;
+        if self.odd == Odd::Refuses && self.samples > 0 {
+            // The side stands still meanwhile, and gives it no sound.
+            let t = Instant::now();
+            while !self.state.go.load(SeqCst) && t.elapsed() < Duration::from_secs(20) {
+                sleep(Duration::from_millis(1));
+            }
+        }
+        let all = matches!(self.odd, Odd::Loads | Odd::Fails | Odd::Refuses);
         let (words, mut out): (Vec<_>, Vec<_>) = self.hearing.poll().into_iter().partition(|h| all || matches!(h, Heard::Partial(..) | Heard::Final(..)));
         self.kept.extend(words.into_iter().map(|h| (Instant::now(), h)));
         while let Some((t, _)) = self.kept.front()
@@ -106,6 +116,8 @@ impl Hearing for Ear {
                 Odd::Loads => !zh || self.state.go.load(SeqCst),
                 Odd::Fails if zh => self.state.opens.load(SeqCst) == 4,
                 Odd::Fails => self.state.failures.load(SeqCst) == 2,
+                // Each time it is asked, up to `QUEUE` pieces have come.
+                Odd::Refuses => self.polls > 2 * 40 * RATE as usize / FRAME / QUEUE,
                 Odd::Lags(secs) => !zh || t.elapsed() >= Duration::from_secs(secs),
                 _ => true,
             }
@@ -139,8 +151,12 @@ fn begin(odd: Odd, lines: Vec<Line>) -> Session {
 fn begin_with(odd: Odd, script: Script) -> (Session, Arc<State>) {
     let state = Arc::new(State::default());
     let engine = Engines(fake(script), odd, state.clone());
-    let input = Input::Samples { theirs: voice(Speaker::Theirs, 60.0), mine: voice(Speaker::Mine, 60.0), realtime: true };
-    (Session::start(input, Lang::ZhTw, Arc::new(engine)).unwrap(), state)
+    (Session::start(a_minute(), Lang::ZhTw, Arc::new(engine)).unwrap(), state)
+}
+
+/// Of both sides. A busy computer takes many seconds to make it.
+fn a_minute() -> Input {
+    Input::Samples { theirs: voice(Speaker::Theirs, 60.0), mine: voice(Speaker::Mine, 60.0), realtime: true }
 }
 
 fn count(got: &[Event], f: fn(&Event) -> bool) -> usize {
@@ -190,9 +206,10 @@ fn an_engine_that_panics_loses_one_side() {
 
 #[test]
 fn a_side_that_hangs_while_opening_holds_nothing_up() {
+    let (engine, input) = (Engines(fake(Script::default()), Odd::Opens, Arc::default()), a_minute());
     let t = Instant::now();
-    let s = begin(Odd::Opens, vec![]);
-    assert!(t.elapsed() < Duration::from_secs(6));
+    let s = Session::start(input, Lang::ZhTw, Arc::new(engine)).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
     let got = events_until(s, 10.0, |got| count(got, |e| matches!(e, Event::Ready(_))) == 1);
     assert_eq!(count(&got, |e| matches!(e, Event::Ready(_))), 1, "{got:?}");
 }
@@ -346,9 +363,14 @@ fn what_stays_of_a_long_sentence_is_not_heard_again() {
 #[test]
 fn the_last_words_come_though_the_rest_is_refused() {
     let last = Line { speaker: Speaker::Theirs, ..mine(f64::INFINITY, "最後", 1.0, 1.9) };
-    let engine = Engines(fake(Script { zh: half_a_second(), lines: vec![last], ..Script::default() }), Odd::Refuses, Arc::default());
+    let state = Arc::new(State::default());
+    let engine = Engines(fake(Script { lines: vec![last], ..Script::default() }), Odd::Refuses, state.clone());
     let stop = |s: &Shared| s.ending.set((Instant::now(), true)).unwrap();
-    let got = with_much_waiting(Arc::new(engine), stop, |got| got.iter().any(|e| matches!(e, Event::Lost { .. })));
+    let got = with_much_waiting(Arc::new(engine), stop, |got| {
+        // Asked again after `Ready`: now it is stopped and the sound is over.
+        state.go.store(!got.is_empty(), SeqCst);
+        got.iter().any(|e| matches!(e, Event::Lost { .. }))
+    });
     assert!(text(&got, "最後"), "{got:?}");
 }
 

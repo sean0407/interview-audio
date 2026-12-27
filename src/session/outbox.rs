@@ -2,8 +2,10 @@
 //! ones; the sides never wait for it.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Condvar, Mutex};
+use std::thread::sleep;
+use std::time::Duration;
 
 use super::lock;
 use crate::{Event, Speaker};
@@ -11,8 +13,10 @@ use crate::{Event, Speaker};
 /// The caller's channel. What is in it can't be taken back, so it is short; a
 /// caller that looks in from time to time still finds more than one.
 pub(super) const CHANNEL: usize = 64;
-/// At most 10 000 with the channel and the one `pump` holds.
-const WAITING: usize = 10_000 - CHANNEL - 1;
+/// At most 10 000 with the channel.
+const WAITING: usize = 10_000 - CHANNEL;
+/// How long a full channel is left alone.
+const FULL: Duration = Duration::from_millis(5);
 
 #[derive(Default)]
 pub(super) struct Outbox {
@@ -28,6 +32,21 @@ struct Queue {
     count: u64,
     lost: Vec<Speaker>,
     closed: bool,
+}
+
+impl Queue {
+    fn pop(&mut self) -> Option<(u64, Event)> {
+        let partial = match (self.partials.front(), self.others.front()) {
+            (Some(p), Some(o)) => p.0 < o.0,
+            (p, _) => p.is_some(),
+        };
+        if partial { self.partials.pop_front() } else { self.others.pop_front() }
+    }
+
+    /// It comes next again.
+    fn first(&mut self, event: (u64, Event)) {
+        if matches!(event.1, Event::Partial { .. }) { self.partials.push_front(event) } else { self.others.push_front(event) }
+    }
 }
 
 impl Outbox {
@@ -63,27 +82,33 @@ impl Outbox {
         self.more.notify_one();
     }
 
-    /// Waits for the next one; None after `Stopped`.
-    fn next(&self) -> Option<Event> {
+    /// All that the caller's channel hasn't got, in order.
+    pub fn rest(&self) -> Vec<Event> {
         let mut q = lock(&self.queue);
-        loop {
-            let partial = match (q.partials.front(), q.others.front()) {
-                (Some(p), Some(o)) => p.0 < o.0,
-                (p, _) => p.is_some(),
-            };
-            let first = if partial { q.partials.pop_front() } else { q.others.pop_front() };
-            if first.is_some() || q.closed {
-                return first.map(|e| e.1);
-            }
-            q = self.more.wait(q).unwrap_or_else(|e| e.into_inner());
-        }
+        std::iter::from_fn(|| q.pop()).map(|e| e.1).collect()
     }
 
-    /// Hands them on until `Stopped`, or until the caller is gone.
+    /// Hands them on until `Stopped`, or until the caller is gone. Each is in the
+    /// queue or in the channel, never in between.
     pub fn pump(&self, to: SyncSender<Event>) {
-        while let Some(e) = self.next() {
-            if to.send(e).is_err() {
-                return;
+        let mut q = lock(&self.queue);
+        loop {
+            let Some((n, event)) = q.pop() else {
+                if q.closed {
+                    return;
+                }
+                q = self.more.wait(q).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            match to.try_send(event) {
+                Ok(()) => {}
+                Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(event)) => {
+                    q.first((n, event));
+                    drop(q);
+                    sleep(FULL);
+                    q = lock(&self.queue);
+                }
             }
         }
     }

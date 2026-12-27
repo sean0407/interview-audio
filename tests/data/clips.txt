@@ -1,0 +1,9 @@
+# What `say` speaks for the comparison with OpenIV: name|voice|language|text.
+# Made on the spot, never kept: `say -o` gives the same file each time.
+zh_plain|Meijia|zh-TW|你好，謝謝你今天過來。請先用三分鐘介紹一下你自己，還有你為什麼想要加入我們公司。
+zh_terms|Meijia|zh-TW|你們的客服系統用的是 RAG 架構，請問你怎麼評估 retrieval 的品質，又怎麼處理大型語言模型的 hallucination？
+zh_pause|Meijia|zh-TW|我們先談上一份工作。[[slnc 3000]]你離開的原因是什麼？[[slnc 5000]]好，那我們換下一題。
+zh_long|Meijia|zh-TW|上一份工作我負責一個電商平台的推薦系統，團隊一共有六個人。剛開始的時候，點擊率只有百分之二，而且每次更新模型都要花兩天。我先把資料流程整理乾淨，再把訓練時間縮短到三個小時。後來我們做了線上實驗，三個月之後點擊率提高到百分之五。這段經驗讓我學到，先把基礎做好，比一開始就用最複雜的模型更重要。最後我也把整個流程寫成文件，讓新來的同事可以在一個星期之內上手。
+en_plain|Samantha|en-US|Thank you for coming in today. Could you walk me through a project you are proud of, and tell me what your own part in it was?
+en_terms|Samantha|en-US|We deploy with Kubernetes and Terraform, and every pull request runs through a continuous integration pipeline. How would you reduce the latency of a PostgreSQL query that scans ten million rows?
+en_long|Samantha|en-US|In my last job I was responsible for the payment service of an online store. When I joined, about three percent of all payments failed, and nobody knew why. I started by adding better logs, and within two weeks we found that most of the failures came from a single timeout. We changed how the service retries, and the failure rate went down to less than half a percent. [[slnc 2500]] After that I spent a few months on testing, because the team was afraid of making changes. By the end of the year we could release every day instead of once a month.
