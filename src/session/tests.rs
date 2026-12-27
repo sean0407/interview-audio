@@ -1,5 +1,8 @@
 //! What the contract tests can't see: engines that misbehave.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
 use super::*;
 use crate::Heard;
 use crate::Hearing;
@@ -16,53 +19,112 @@ enum Odd {
     Finishes,
     /// `finish` never returns, for either.
     Sticks,
-    /// `poll` panics in Chinese after 3 seconds of sound.
+    /// Chinese panics once English hears something.
     Breaks,
+    /// English says nothing until the test lets it.
+    Waits,
+    /// Chinese says nothing, not even `Ready`, until the test lets it.
+    Loads,
+    /// Chinese isn't ready before English is opened for both sides, nor English
+    /// before that has failed.
+    Fails,
+    /// Chinese takes so many seconds to write down what it hears.
+    Lags(u64),
     /// `push` waits for the computer's side, though it mustn't.
     Pushes,
+    /// `push` takes 10 seconds of sound and no more.
+    Refuses,
 }
 
 /// The stand-in engine, but one side does something odd.
-struct Engines(Arc<Fake>, Odd, Mutex<usize>);
+struct Engines(Arc<Fake>, Odd, Arc<State>);
 
-/// Whether it is the computer's side, and the samples so far.
-struct Ear(Box<dyn Hearing>, Odd, bool, usize);
+/// So that the test decides what comes first, not the speed of the computer.
+#[derive(Default)]
+struct State {
+    opens: AtomicUsize,
+    /// English has got sound.
+    english: AtomicBool,
+    /// It may speak.
+    go: AtomicBool,
+    /// Sentences and failures that the lanes have been told.
+    finals: AtomicUsize,
+    failures: AtomicUsize,
+}
+
+struct Ear {
+    hearing: Box<dyn Hearing>,
+    lang: Lang,
+    odd: Odd,
+    /// It is the computer's side.
+    theirs: bool,
+    samples: usize,
+    /// What it doesn't say yet.
+    kept: VecDeque<(Instant, Heard)>,
+    state: Arc<State>,
+}
 
 impl Engine for Engines {
+    fn catch_up_timeout(&self) -> Duration {
+        self.0.catch_up_timeout()
+    }
+
     fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {
-        let n = std::mem::replace(&mut *lock(&self.2), 1);
-        if self.1 == Odd::Opens && n == 0 {
+        if self.2.opens.fetch_add(1, SeqCst) == 0 && self.1 == Odd::Opens {
             sleep(Duration::from_secs(20));
         }
-        let odd = if self.1 == Odd::Breaks && lang == Lang::EnUs { Odd::None } else { self.1 };
-        Ok(Box::new(Ear(self.0.open(lang)?, odd, false, 0)))
+        Ok(Box::new(Ear { hearing: self.0.open(lang)?, lang, odd: self.1, theirs: false, samples: 0, kept: VecDeque::new(), state: self.2.clone() }))
     }
 }
 
 impl Hearing for Ear {
     fn push(&mut self, samples: &[f32]) -> Result<()> {
-        self.2 |= samples.iter().any(|v| *v > 0.0 && *v < 0.05);
-        if self.2 && self.1 == Odd::Pushes {
+        self.theirs |= samples.iter().any(|v| *v > 0.0 && *v < 0.05);
+        if self.theirs && self.odd == Odd::Pushes {
             sleep(Duration::from_secs(20));
         }
-        self.3 += samples.len();
-        self.0.push(samples)
+        if self.lang == Lang::EnUs {
+            self.state.english.store(true, SeqCst);
+        }
+        self.samples += samples.len();
+        if self.odd == Odd::Refuses && self.samples > 10 * RATE as usize {
+            bail!("on purpose");
+        }
+        self.hearing.push(samples)
     }
 
     fn poll(&mut self) -> Vec<Heard> {
-        assert!(!(self.2 && self.1 == Odd::Panics), "on purpose");
-        assert!(!(self.3 > 3 * RATE as usize && self.1 == Odd::Breaks), "on purpose");
-        self.0.poll()
+        let zh = self.lang == Lang::ZhTw;
+        assert!(!(self.theirs && self.odd == Odd::Panics), "on purpose");
+        assert!(!(zh && self.odd == Odd::Breaks && self.state.english.load(SeqCst)), "on purpose");
+        let all = matches!(self.odd, Odd::Loads | Odd::Fails);
+        let (words, mut out): (Vec<_>, Vec<_>) = self.hearing.poll().into_iter().partition(|h| all || matches!(h, Heard::Partial(..) | Heard::Final(..)));
+        self.kept.extend(words.into_iter().map(|h| (Instant::now(), h)));
+        while let Some((t, _)) = self.kept.front()
+            && match self.odd {
+                Odd::Waits => zh || self.state.go.load(SeqCst),
+                Odd::Loads => !zh || self.state.go.load(SeqCst),
+                Odd::Fails if zh => self.state.opens.load(SeqCst) == 4,
+                Odd::Fails => self.state.failures.load(SeqCst) == 2,
+                Odd::Lags(secs) => !zh || t.elapsed() >= Duration::from_secs(secs),
+                _ => true,
+            }
+        {
+            out.extend(self.kept.pop_front().map(|(_, h)| h));
+        }
+        self.state.finals.fetch_add(out.iter().filter(|h| matches!(h, Heard::Final(..))).count(), SeqCst);
+        self.state.failures.fetch_add(out.iter().filter(|h| zh && matches!(h, Heard::Failed(_))).count(), SeqCst);
+        out
     }
 
     fn finish(self: Box<Self>) -> Vec<Heard> {
-        if self.2 && self.1 == Odd::Finishes {
+        if self.theirs && self.odd == Odd::Finishes {
             sleep(Duration::from_secs(7));
         }
-        if self.1 == Odd::Sticks {
+        if self.odd == Odd::Sticks {
             sleep(Duration::from_secs(20));
         }
-        self.0.finish()
+        self.kept.into_iter().map(|(_, h)| h).chain(self.hearing.finish()).collect()
     }
 }
 
@@ -71,9 +133,14 @@ fn mine(at: f64, text: &str, start: f64, end: f64) -> Line {
 }
 
 fn begin(odd: Odd, lines: Vec<Line>) -> Session {
-    let engine = Engines(fake(Script { lines, ..Script::default() }), odd, Mutex::new(0));
+    begin_with(odd, Script { lines, ..Script::default() }).0
+}
+
+fn begin_with(odd: Odd, script: Script) -> (Session, Arc<State>) {
+    let state = Arc::new(State::default());
+    let engine = Engines(fake(script), odd, state.clone());
     let input = Input::Samples { theirs: voice(Speaker::Theirs, 60.0), mine: voice(Speaker::Mine, 60.0), realtime: true };
-    Session::start(input, Lang::ZhTw, Arc::new(engine)).unwrap()
+    (Session::start(input, Lang::ZhTw, Arc::new(engine)).unwrap(), state)
 }
 
 fn count(got: &[Event], f: fn(&Event) -> bool) -> usize {
@@ -126,8 +193,8 @@ fn a_side_that_hangs_while_opening_holds_nothing_up() {
     let t = Instant::now();
     let s = begin(Odd::Opens, vec![]);
     assert!(t.elapsed() < Duration::from_secs(6));
-    let got = events(s, 0.5);
-    assert_eq!(got.iter().filter(|e| matches!(e, Event::Ready(_))).count(), 1, "{got:?}");
+    let got = events_until(s, 10.0, |got| count(got, |e| matches!(e, Event::Ready(_))) == 1);
+    assert_eq!(count(&got, |e| matches!(e, Event::Ready(_))), 1, "{got:?}");
 }
 
 #[test]
@@ -139,15 +206,20 @@ fn a_side_that_waits_in_push_is_lost_and_the_other_goes_on() {
 /// The microphone's last words wait to be compared, but not for too long.
 #[test]
 fn the_last_words_come_though_the_other_side_is_stuck() {
-    let got = events(begin(Odd::Finishes, vec![mine(f64::INFINITY, "最後", 0.5, 0.9)]), 1.2);
+    let s = begin(Odd::Finishes, vec![mine(f64::INFINITY, "最後", 0.5, 0.9)]);
+    while lock(&s.shared.theirs).heard_to() < 1.1 {
+        sleep(Duration::from_millis(5));
+    }
+    let got = events(s, 0.0);
     assert!(text(&got, "最後"), "{got:?}");
 }
 
 /// Settled, but not compared yet when it is stopped, and no `finish` returns.
 #[test]
 fn settled_words_come_though_finish_is_stuck() {
-    let s = begin(Odd::Sticks, vec![mine(1.0, "說完了", 0.5, 0.9)]);
-    while lock(&s.shared.theirs).heard_to() < 1.1 {
+    let script = Script { lines: vec![mine(1.0, "說完了", 0.5, 0.9)], ..Script::default() };
+    let (s, state) = begin_with(Odd::Sticks, script);
+    while state.finals.load(SeqCst) == 0 {
         sleep(Duration::from_millis(5));
     }
     let got = events(s, 0.0);
@@ -175,38 +247,115 @@ fn the_new_language_goes_on_from_a_broken_old_one() {
     assert_eq!(own, ["一", "->", "one", "two"], "{got:?}");
 }
 
-/// The first model took half a minute, and is still hearing what waited for it
-/// when another language is asked for: all of that is still heard.
-#[test]
-fn changing_the_language_leaves_nothing_of_what_waited() {
-    let line = |lang, at, text: &str, start, end| Line { speaker: Speaker::Theirs, lang, ..mine(at, text, start, end) };
-    let engine = fake(Script {
-        zh: Model { ready_after: Duration::from_millis(500), ..Model::default() },
-        lines: vec![line(Lang::ZhTw, 2.0, "一", 1.0, 1.9), line(Lang::ZhTw, 16.0, "二", 15.0, 15.9), line(Lang::EnUs, 39.0, "three", 38.0, 38.9)],
-        ..Script::default()
-    });
+/// A side by itself, with 40 seconds of sound that are there at once and a model
+/// that takes half a second: most of it still waits when it is `Ready`. Then
+/// `on_ready`; the events until `enough`.
+fn with_much_waiting(engine: Arc<dyn Engine>, on_ready: impl Fn(&Shared), enough: impl Fn(&[Event]) -> bool) -> Vec<Event> {
     let shared = Arc::new(Shared { out: Outbox::default(), want: Mutex::new((0, Lang::ZhTw)), ending: OnceLock::new(), theirs: Mutex::new(Theirs::new(Lang::ZhTw)) });
     let (to, sound) = sync_channel(4000);
-    voice(Speaker::Theirs, 40.0).chunks(FRAME).for_each(|s| to.send(s.to_vec()).unwrap());
+    let mut to = Some(to);
+    voice(Speaker::Theirs, 40.0).chunks(FRAME).for_each(|s| to.as_ref().unwrap().send(s.to_vec()).unwrap());
     let lane = Lane::new(Speaker::Theirs, Lang::ZhTw, engine, shared.clone(), sound, Arc::default(), false, channel().0);
-    let (tx, events) = channel();
-    let (pumped, all) = sync_channel(CHANNEL);
+    let (pumped, events) = sync_channel(CHANNEL);
     let s = shared.clone();
     std::thread::spawn(move || s.out.pump(pumped));
-    std::thread::spawn(move || all.iter().for_each(|e| tx.send(e).unwrap()));
     std::thread::spawn(move || lane.live());
     let mut got = vec![];
-    while !text(&got, "three") {
+    while !enough(&got) {
         let e = events.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{got:?}"));
         if matches!(e, Event::Ready(_)) {
-            *lock(&shared.want) = (1, Lang::EnUs);
+            on_ready(&shared);
+            if shared.ending.get().is_some() {
+                drop(to.take());
+            }
         }
         got.push(e);
     }
     let _ = shared.ending.set((Instant::now(), false));
     shared.out.send(Event::Stopped);
-    assert!(text(&got, "一") && text(&got, "二"), "{got:?}");
-    drop(to);
+    got
+}
+
+fn half_a_second() -> Model {
+    Model { ready_after: Duration::from_millis(500), ..Model::default() }
+}
+
+/// Another language is asked for: what waited is still heard, and written down
+/// by an engine that takes its time, or far too long.
+#[test]
+fn changing_the_language_leaves_nothing_of_what_waited() {
+    for (lag, timeout) in [(2, 15), (3600, 3)] {
+        let line = |lang, at, text: &str, start, end| Line { speaker: Speaker::Theirs, lang, ..mine(at, text, start, end) };
+        let lines = vec![line(Lang::ZhTw, 2.0, "一", 1.0, 1.9), line(Lang::ZhTw, 16.0, "二", 15.0, 15.9), line(Lang::EnUs, 39.0, "three", 38.0, 38.9)];
+        let script = Script { zh: half_a_second(), lines, catch_up_timeout: Some(Duration::from_secs(timeout)), ..Script::default() };
+        let engine = Engines(fake(script), Odd::Lags(lag), Arc::default());
+        let got = with_much_waiting(Arc::new(engine), |s| *lock(&s.want) = (1, Lang::EnUs), |got| text(got, "three"));
+        let own: Vec<_> = got.iter().filter_map(|e| if let Event::Final { text, .. } = e { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(own, ["一", "二", "three"], "{got:?}");
+    }
+}
+
+/// Once that is written down, a change is as quick as any.
+#[test]
+fn what_waited_holds_up_no_later_change() {
+    let zh = Model { ready_after: Duration::from_millis(1500), ..Model::default() };
+    let lines = vec![mine(1.5, "一", 0.5, 1.4), Line { lang: Lang::EnUs, ..mine(1.5, "one", 0.5, 1.4) }];
+    let (s, _) = begin_with(Odd::None, Script { zh, lines, ..Script::default() });
+    let mut got = vec![];
+    wait(&s, &mut got, 20.0, |got| text(got, "一"));
+    let t = Instant::now();
+    s.set_lang(Lang::EnUs);
+    wait(&s, &mut got, 20.0, |got| got.iter().any(|e| matches!(e, Event::Lang { speaker: Speaker::Mine, .. })));
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}: {got:?}", t.elapsed());
+}
+
+/// The last seconds begin in the middle of a long sentence that isn't settled:
+/// what was said of it before them must not get lost.
+#[test]
+fn a_long_sentence_under_way_is_kept() {
+    let long = Line { speaker: Speaker::Theirs, what: What::Partial("很長的一句".into(), Span { start: 1.0, end: 39.0 }), ..mine(39.5, "", 0.0, 0.0) };
+    let end = Line { speaker: Speaker::Theirs, lang: Lang::EnUs, ..mine(39.5, "end", 38.0, 39.0) };
+    let engine = fake(Script { zh: half_a_second(), lines: vec![long, end], ..Script::default() });
+    let got = with_much_waiting(engine, |s| *lock(&s.want) = (1, Lang::EnUs), |got| got.iter().any(|e| matches!(e, Event::Lang { .. })));
+    assert!(text(&got, "很長的一句"), "{got:?}");
+}
+
+/// It is stopped, and the engine doesn't take all the rest at once: what it
+/// makes of the sound it has still comes, and then why there is no more.
+#[test]
+fn the_last_words_come_though_the_rest_is_refused() {
+    let last = Line { speaker: Speaker::Theirs, ..mine(f64::INFINITY, "最後", 1.0, 1.9) };
+    let engine = Engines(fake(Script { zh: half_a_second(), lines: vec![last], ..Script::default() }), Odd::Refuses, Arc::default());
+    let stop = |s: &Shared| s.ending.set((Instant::now(), true)).unwrap();
+    let got = with_much_waiting(Arc::new(engine), stop, |got| got.iter().any(|e| matches!(e, Event::Lost { .. })));
+    assert!(text(&got, "最後"), "{got:?}");
+}
+
+/// Two engines end the same sentence a bit differently: it isn't said twice.
+/// One that goes on for longer is. Neither leaves a partial behind.
+#[test]
+fn a_sentence_that_ends_a_bit_later_is_the_same_one() {
+    for (end, own) in [(1.85, vec!["一"]), (2.0, vec!["一", "one"])] {
+        let en = |at, what| Line { speaker: Speaker::Theirs, lang: Lang::EnUs, at, what };
+        let span = |end| Span { start: 0.5, end };
+        let lines = vec![
+            Line { speaker: Speaker::Theirs, ..mine(1.5, "一", 0.5, 1.4) },
+            en(2.5, What::Partial("one and".into(), span(2.4))),
+            en(2.6, What::Final("one".into(), span(end))),
+        ];
+        let (s, state) = begin_with(Odd::Waits, Script { lines, catch_up_timeout: Some(Duration::from_millis(1000)), ..Script::default() });
+        let mut got = vec![];
+        wait(&s, &mut got, 20.0, |got| text(got, "一"));
+        s.set_lang(Lang::EnUs);
+        wait(&s, &mut got, 20.0, |got| got.iter().any(|e| matches!(e, Event::Lang { speaker: Speaker::Theirs, .. })));
+        state.go.store(true, SeqCst);
+        wait(&s, &mut got, 20.0, |got| count(got, |e| matches!(e, Event::Partial { .. })) == 1);
+        got.extend(events(s, 1.0));
+        let finals: Vec<_> = got.iter().filter_map(|e| if let Event::Final { text, .. } = e { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(finals, own, "{got:?}");
+        let cleared = got.iter().any(|e| matches!(e, Event::Partial { text, .. } if text.is_empty()));
+        assert_eq!(cleared, own.len() == 1, "{got:?}");
+    }
 }
 
 /// Chinese broke, and English hears nothing for so long that the old words are
@@ -217,7 +366,7 @@ fn words_after_the_old_one_broke_are_not_too_old() {
     let en = |at, text: &str, start, end| Line { lang: Lang::EnUs, ..mine(at, text, start, end) };
     let s = begin(Odd::Breaks, vec![mine(0.6, "一", 0.1, 0.5), partial, en(12.0, "both", 0.1, 0.9), en(12.0, "two", 1.0, 1.5), en(12.0, "three", 11.0, 11.5)]);
     let mut got = vec![];
-    wait(&s, &mut got, 20.0, |got| text(got, "一"));
+    wait(&s, &mut got, 20.0, |got| text(got, "一") && count(got, |e| matches!(e, Event::Partial { .. })) == 1);
     s.set_lang(Lang::EnUs);
     got.extend(events_until(s, 20.0, |got| text(got, "three")));
     let own: Vec<_> = got.iter().filter_map(|e| if let Event::Final { text, .. } = e { Some(text.as_str()) } else { None }).collect();
@@ -294,10 +443,9 @@ fn a_language_asked_for_before_the_first_is_ready() {
 #[test]
 fn the_other_language_takes_over_from_a_broken_first_one() {
     for works in [true, false] {
-        let zh = Model { ready_after: Duration::from_millis(300), broken: Some(Why::NoModel), ..Model::default() };
-        let en = Model { ready_after: Duration::from_secs(2), broken: (!works).then_some(Why::NoModel), ..Model::default() };
-        let input = Input::Samples { theirs: vec![], mine: vec![], realtime: true };
-        let s = Session::start(input, Lang::ZhTw, fake(Script { zh, en, ..Script::default() })).unwrap();
+        let zh = Model { broken: Some(Why::NoModel), ..Model::default() };
+        let en = Model { broken: (!works).then_some(Why::NoModel), ..Model::default() };
+        let (s, _) = begin_with(Odd::Fails, Script { zh, en, ..Script::default() });
         s.set_lang(Lang::EnUs);
         let got = events_until(s, 20.0, |got| count(got, |e| matches!(e, Event::Ready(_) | Event::Lost { .. })) == 2);
         let (langs, failures) = (count(&got, |e| matches!(e, Event::Lang { .. })), count(&got, |e| matches!(e, Event::LangFailed { .. })));
@@ -308,17 +456,16 @@ fn the_other_language_takes_over_from_a_broken_first_one() {
 
 #[test]
 fn back_to_the_first_language_before_it_is_ready_opens_nothing_again() {
-    let slow = Model { ready_after: Duration::from_secs(4), ..Model::default() };
-    let engine = fake(Script { zh: slow.clone(), en: slow, ..Script::default() });
-    let input = Input::Samples { theirs: vec![], mine: vec![], realtime: true };
-    let s = Session::start(input, Lang::ZhTw, engine.clone()).unwrap();
+    let never = Model { ready_after: Duration::from_secs(3600), ..Model::default() };
+    let (s, state) = begin_with(Odd::Loads, Script { en: never, ..Script::default() });
     s.set_lang(Lang::EnUs);
-    while engine.opens() < 4 {
+    while state.opens.load(SeqCst) < 4 {
         sleep(Duration::from_millis(5));
     }
     s.set_lang(Lang::ZhTw);
-    let got = events_until(s, 20.0, |got| count(got, |e| matches!(e, Event::Ready(_))) == 2);
-    assert_eq!(engine.opens(), 4, "each language once a side");
+    state.go.store(true, SeqCst);
+    let got = events_until(s, 20.0, |got| count(got, |e| matches!(e, Event::Ready(_))) == 2 && count(got, |e| matches!(e, Event::Lang { .. })) == 2);
+    assert_eq!(state.opens.load(SeqCst), 4, "each language once a side");
     let answers: Vec<_> = got.iter().filter(|e| matches!(e, Event::Lang { .. } | Event::LangFailed { .. })).collect();
     assert!(answers.len() == 2 && answers.iter().all(|e| matches!(e, Event::Lang { lang: Lang::ZhTw, .. })), "{got:?}");
     assert_eq!(got.iter().filter(|e| matches!(e, Event::Ready(_))).count(), 2, "{got:?}");

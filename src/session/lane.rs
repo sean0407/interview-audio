@@ -18,6 +18,14 @@ const AGAIN: f64 = 10.0;
 const FAST: f64 = 20.0;
 /// A new language has caught up if it is this close to the end of the old text.
 const CLOSE_TO: f64 = 0.5;
+/// Its sentence is the same as the last that was kept if it goes on only so much
+/// longer: two engines don't quite agree where it ends.
+const SAME: f64 = 0.5;
+/// And times are off by so much anyway.
+const EDGE: f64 = 0.05;
+/// An engine that had to catch up has written it all down after so long without
+/// a new word.
+const QUIET: Duration = Duration::from_secs(4);
 /// How long the microphone's words wait for what the loudspeakers said.
 const WAIT: Duration = Duration::from_secs(1);
 /// And how many of them at most.
@@ -184,6 +192,11 @@ pub(super) struct Lane {
     now: Option<Ear>,
     base: f64,
     from: f64,
+    /// One that begins no later than `from` has to end after this.
+    had: f64,
+    /// It got the sound until then all at once and may still be writing; and
+    /// when the last of that sound or a new word came.
+    writes: Option<(f64, Instant)>,
     /// `Ready` was said.
     ready: bool,
     /// The one for `lang` until the first is ready.
@@ -221,6 +234,8 @@ impl Lane {
             now: None,
             base: 0.0,
             from: 0.0,
+            had: 0.0,
+            writes: None,
             ready: false,
             first: None,
             broken: None,
@@ -346,9 +361,14 @@ impl Lane {
 
     fn words(&mut self, at: Instant, mut words: Words) {
         let Span { start, end } = words.span;
-        // The language before has these already.
-        if start < self.from && end <= self.from + 0.05 {
-            return;
+        if start < self.from + EDGE && end <= self.had {
+            // The language before has it. A longer partial of it may be shown.
+            words.text.clear();
+        }
+        if let Some((_, last)) = &mut self.writes
+            && !words.text.is_empty()
+        {
+            *last = Instant::now();
         }
         if words.text.is_empty() {
             // It came to nothing: its partials that still wait go too.
@@ -431,6 +451,7 @@ impl Lane {
             self.shared.out.send(Event::Lang { speaker: self.speaker, lang, from: self.secs() });
         }
 
+        self.check_writing();
         if let Some(first) = self.first.take() {
             match self.step(first) {
                 Ok(c) => self.first = c,
@@ -483,11 +504,6 @@ impl Lane {
                     Stage::Loading(Ear::new(h))
                 }
             },
-            Stage::Loading(ear) if self.now.as_ref().is_some_and(|now| now.fed + (RATE as usize) < self.recent.total) => {
-                // The old one first gets all that waited for it, or nobody would.
-                c.alive = Instant::now();
-                Stage::Loading(ear)
-            }
             Stage::Loading(mut ear) => {
                 let mut ready = false;
                 for heard in ear.poll() {
@@ -524,7 +540,15 @@ impl Lane {
         };
         if let Stage::CatchingUp(ear, trial) = c.stage {
             let late = trial.since.elapsed() >= self.engine.catch_up_timeout();
-            let Some(over) = self.caught_up(&trial).or(late.then_some(Over::Now)) else {
+            let over = match self.now.take_if(|_| late && self.writes.is_some()) {
+                Some(now) => {
+                    let heard = self.last_words(now);
+                    self.hear(heard);
+                    Some(Over::Now)
+                }
+                None => self.caught_up(&trial).or(late.then_some(Over::Now)),
+            };
+            let Some(over) = over else {
                 return Ok(Some(Coming { stage: Stage::CatchingUp(ear, trial), ..c }));
             };
             self.hand_over(c.lang, trial, over);
@@ -547,18 +571,38 @@ impl Lane {
         Ok(Trial { base, from, since: Instant::now(), words: vec![] })
     }
 
+    /// Whether what it had to catch up on is written down.
+    fn check_writing(&mut self) {
+        let end = self.last().map_or(0.0, |s| s.end);
+        if let (Some(now), Some((to, last))) = (&self.now, &mut self.writes) {
+            if (now.fed as f64) < *to * RATE {
+                *last = Instant::now();
+            }
+            if end >= *to - CLOSE_TO || last.elapsed() >= QUIET {
+                self.writes = None;
+            }
+        }
+    }
+
+    /// Its last sentence, settled or not.
+    fn last(&self) -> Option<Span> {
+        self.partial.as_ref().map(|w| w.span).or(self.said.back().copied())
+    }
+
     /// `at`, or the end of the sentence that this would cut.
     fn not_inside(&self, at: f64) -> f64 {
-        self.said.iter().find(|s| s.start < at && at < s.end).map_or(at, |s| s.end)
+        self.said.iter().chain(self.partial.as_ref().map(|w| &w.span)).find(|s| s.start < at && at < s.end).map_or(at, |s| s.end)
     }
 
     /// Where it may take over without a word being lost, if it may.
     fn caught_up(&self, trial: &Trial) -> Option<Over> {
+        if self.now.is_some() && self.writes.is_some() {
+            return None;
+        }
         // Not more than the last seconds, however long it took. A long sentence
         // may have been settled since.
         let from = self.not_inside(trial.from.max(self.secs() - AGAIN));
-        let last = self.partial.as_ref().map(|w| w.span).or(self.said.back().copied());
-        let end = last.map_or(0.0, |s| s.end);
+        let end = self.last().map_or(0.0, |s| s.end);
         (end <= from || trial.heard(end)).then_some(Over::From(from))
     }
 
@@ -598,6 +642,8 @@ impl Lane {
             self.shared.out.send(Event::Ready(self.speaker));
         }
         (self.first, self.broken, self.partial) = (None, None, None);
+        self.had = counts + if self.said.iter().any(|s| s.end == counts) { SAME } else { EDGE };
+        self.writes = self.now.is_none().then(|| (self.secs(), Instant::now()));
         (self.lang, self.base, self.from, self.floor) = (lang, trial.base, counts, counts);
         for (at, words) in trial.words {
             self.words(at, words);
@@ -663,7 +709,7 @@ impl Lane {
             match last.recv_timeout(TICK) {
                 Ok(heard) => return heard,
                 Err(RecvTimeoutError::Disconnected) => return vec![Heard::Failed(crashed())],
-                Err(RecvTimeoutError::Timeout) if since.elapsed() >= LAST_WORDS => return vec![],
+                Err(RecvTimeoutError::Timeout) if since.elapsed() >= LAST_WORDS || self.shared.ending.get().is_some_and(|e| !e.1) => return vec![],
                 Err(RecvTimeoutError::Timeout) => self.release(false),
             }
         }

@@ -112,12 +112,12 @@ fn differences(words: &[String], others: &[String]) -> usize {
     // anywhere, but not just after a "not".
     let mut row: Vec<usize> = (0..=others.len()).map(|i| if i > 0 && not(&others[i - 1]) { OTHER } else { 0 }).collect();
     for word in words {
-        let mut next = vec![row[0] + OTHER];
+        // A word more is of the person's own, unless it means nothing.
+        let own = if FILLS.contains(&word.as_str()) { 1 } else { OTHER };
+        let mut next = vec![row[0] + own];
         for (i, other) in others.iter().enumerate() {
             let heard = row[i] + if word == other { 0 } else { weight(word).max(weight(other)) };
-            // A word more is of the person's own, unless it means nothing.
-            let more = row[i + 1] + if FILLS.contains(&word.as_str()) { 1 } else { OTHER };
-            next.push(heard.min(more).min(next[i] + weight(other)));
+            next.push(heard.min(row[i + 1] + own).min(next[i] + weight(other)));
         }
         row = next;
     }
@@ -125,7 +125,10 @@ fn differences(words: &[String], others: &[String]) -> usize {
 }
 
 const OTHER: usize = 1000;
-const FILLS: &[&str] = &["嗯", "呃", "啊", "喔", "哦", "欸", "um", "uh", "er", "ah", "oh"];
+const FILLS: &[&str] = &[
+    "的", "了", "嗯", "呃", "啊", "喔", "哦", "噢", "欸", "誒", "哎", "唉", "呀", "啦", "嘛", "吧", "呢", "耶", "囉", "a", "an", "the", "um", "uh", "er", "ah",
+    "oh", "hm", "hmm",
+];
 const NOT: &[&str] = &[
     "不", "沒", "没", "別", "无", "無", "非", "未", "not", "no", "never", "cannot", "cant", "dont", "doesnt", "didnt", "wont", "wouldnt", "shouldnt",
     "couldnt", "isnt", "arent", "wasnt", "werent", "havent", "hasnt", "hadnt", "without",
@@ -246,6 +249,22 @@ mod tests {
         // That doesn't count as one more.
         assert_eq!(echo(Some(2.0), "請談彈你怎麼處理模型的換覺"), (Some(true), 2.0));
         assert_eq!(echo(None, "怎麼處理"), (Some(false), f64::NEG_INFINITY));
+    }
+
+    #[test]
+    fn little_words_more_or_less_change_nothing() {
+        for (theirs, mine) in [
+            ("tell me about project that you did last year with them", "the tell me about a project that you did last year with them"),
+            ("tell me about the project that you did last year", "tell me about project that you did last year"),
+            ("請談談你做過最難的一個專案", "嗯請談談你做過最難的一個專案"),
+            ("請談談你做過最難的一個專案", "請談談你做過最難一個專案"),
+            ("請談談你做過最難一個專案", "請談談你做過了最難一個專案"),
+        ] {
+            let mut t = Theirs::new(Lang::ZhTw);
+            t.leaks(Some(1.0));
+            t.said(&words(theirs, 1.0, 5.0));
+            assert_eq!(t.echo(&words(mine, 1.2, 4.8), Lang::ZhTw), Some(true), "{mine}");
+        }
     }
 
     #[test]
