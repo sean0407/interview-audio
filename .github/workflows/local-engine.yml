@@ -1,24 +1,30 @@
-# The engine for Windows with its real speech model: tests/x_asr.rs, and how
-# much it gets right. test.yml has neither the model nor the library. No
-# secrets; the speech is made up on the spot.
+# The engine for Windows with its real speech model: tests/x_asr.rs. test.yml
+# has neither the model nor the library. No secrets; the speech is made up on
+# the spot.
 name: Local engine
 on:
   workflow_dispatch:
   push:
     branches: [swarm/W2, main]
     paths:
+      - .cargo/**
+      - .github/actions/windows-engine/**
       - .github/workflows/local-engine.yml
-      - Cargo.toml
+      - bench/windows/clips.tsv
+      - bench/windows/fetch.sh
+      - bench/windows/measure.py
+      - bench/windows/requirements.txt
+      - build.rs
       - Cargo.lock
-      - src/lib.rs
-      - src/local.rs
-      - src/sentences.rs
-      - src/session/**
-      - src/session.rs
-      - src/x_asr.rs
-      - tests/hearing/**
-      - tests/x_asr.rs
+      - Cargo.toml
       - examples/write_down.rs
+      - src/**
+      - "!src/mac/**"
+      - "!src/mac.rs"
+      - tests/hearing/**
+      - tests/hour/**
+      - tests/local.rs
+      - tests/x_asr.rs
 permissions:
   contents: read
 concurrency:
@@ -27,69 +33,43 @@ concurrency:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
-    env:
-      PYTHONUTF8: "1"
-      RELEASES: https://github.com/k2-fsa/sherpa-onnx/releases/download
-      VOICE: kokoro-multi-lang-v1_1
-      X_ASR: sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05
-      LIBRARY: sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-lib
-      # With it the build takes the library from there and fetches nothing.
-      SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/fetched
-      SPEECH_MODEL: ${{ github.workspace }}/fetched/model
-      SPEECH_SOUNDS: ${{ github.workspace }}/sounds
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-      - run: "pip install --require-hashes --only-binary=:all: -r bench/windows/requirements.txt"
-      # The hashes are the ones GitHub shows for these files.
-      - name: Fetch the model, the library and the voice
-        run: |
-          mkdir fetched && cd fetched
-          fetch() {
-            curl -fsSL --retry 3 -o "$2.tar.bz2" "$RELEASES/$1/$2.tar.bz2"
-            echo "$3 *$2.tar.bz2" | sha256sum -c
-          }
-          fetch v2.0.4 "$LIBRARY" 895a0160132486804490370626028fc97eac9c2fa3fcf6284b838ebbe4d15050
-          fetch asr-models "$X_ASR" fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74
-          fetch tts-models "$VOICE" 6875844c082121da6e448dcb1e7f22f579042589e48611907a7d4913e88bed62
-          tar xjf "$LIBRARY.tar.bz2" && tar xjf "$X_ASR.tar.bz2" && tar xjf "$VOICE.tar.bz2"
-          mv "$X_ASR" model
-          (cd model && ls -l && sha256sum tokens.txt ./*.onnx)
-          (cd "$LIBRARY/lib" && ls -l && sha256sum ./*.dll)
-          ls -l /c/Windows/System32/onnxruntime* || echo "Windows has no onnxruntime of its own"
-      - run: python bench/windows/measure.py make "fetched/$VOICE" sounds
-      - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
-      # Windows may have another onnxruntime.dll, which counts unless there is
-      # one beside the program.
-      - name: Build, with the library beside each program
-        run: |
-          cargo test --locked --features local --lib --test local --test x_asr --example write_down --no-run --message-format=json > built.json
-          python -c "
-          import json, os, shutil, glob
-          for l in open('built.json', encoding='utf-8'):
-              exe = json.loads(l).get('executable') if l.startswith('{') else None
-              if exe:
-                  print(exe)
-                  [shutil.copy(d, os.path.dirname(exe)) for d in glob.glob(f'fetched/{os.environ[\"LIBRARY\"]}/lib/*.dll')]
-          "
-      - run: cargo test --locked --features local --lib sentences
+      - uses: ./.github/actions/windows-engine
+      - run: cargo test --locked --features local --lib -- sentences x_asr --nocapture --test-threads=1
       - run: cargo test --locked --features local --test local
       # Two at once: each keeps up to two processors busy.
       - run: cargo test --locked --features local --test x_asr -- --test-threads=2 --nocapture
-      - name: What it writes down
+      - name: No build with a library that wasn't checked
         run: |
-          cargo build --locked --features local --example write_down --message-format=json > built.json
-          exe=$(python -c "import json;print([j['executable'] for j in map(json.loads, open('built.json', encoding='utf-8')) if j.get('executable')][-1])")
-          cp "fetched/$LIBRARY"/lib/*.dll "$(dirname "$exe")"
-          "$exe" sounds engine.tsv "$SPEECH_MODEL"
-          python bench/windows/measure.py report sounds engine.tsv | tee -a "$GITHUB_STEP_SUMMARY"
-      - if: always()
-        run: cat engine.tsv
+          refuses() {
+            if cargo check --locked --features local --lib 2> refused.txt; then echo "it built: $1"; exit 1; fi
+            grep -F "$1" refused.txt || { cat refused.txt; exit 1; }
+          }
+          archives=$SHERPA_ONNX_ARCHIVE_DIR
+          lib=target/sherpa-onnx-prebuilt/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-lib/lib
+          cargo check --locked --features local --lib
+          # What an earlier build left is there in all of these.
+          unset SHERPA_ONNX_ARCHIVE_DIR
+          refuses "SHERPA_ONNX_ARCHIVE_DIR must name the folder"
+          SHERPA_ONNX_LIB_DIR=$PWD/$lib refuses "SHERPA_ONNX_LIB_DIR is set"
+          mkdir other && echo other > other/sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-lib.tar.bz2
+          SHERPA_ONNX_ARCHIVE_DIR=$PWD/other refuses "is not the one of sherpa-onnx's release"
+          export SHERPA_ONNX_ARCHIVE_DIR=$archives
+          for f in onnxruntime.dll sherpa-onnx-c-api.lib; do
+            cp $lib/$f kept
+            echo x >> $lib/$f
+            refuses "$f is not the one of sherpa-onnx's release"
+            cp kept $lib/$f
+          done
+          cp $lib/onnxruntime.dll $lib/another.dll
+          refuses "another.dll doesn't belong there"
+          mv $lib/another.dll kept
+          cargo clean -p sherpa-onnx-sys -p interview-audio
+          cargo check --locked --features local --lib

@@ -1,0 +1,44 @@
+# On Windows: the library, the speech model and made-up speech, and the engine
+# built with them. After it SPEECH_MODEL, SPEECH_SOUNDS, SHERPA_ONNX_ARCHIVE_DIR
+# and WRITE_DOWN (a program) are set.
+name: Windows engine
+description: Fetches what the engine for Windows needs, and builds it
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.13"
+    - shell: bash
+      run: |
+        pip install --require-hashes --only-binary=:all: -r bench/windows/requirements.txt
+        {
+          echo "PYTHONUTF8=1"
+          echo "SHERPA_ONNX_ARCHIVE_DIR=$GITHUB_WORKSPACE/fetched"
+          echo "SPEECH_MODEL=$GITHUB_WORKSPACE/fetched/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05"
+          echo "SPEECH_SOUNDS=$GITHUB_WORKSPACE/sounds"
+        } >> "$GITHUB_ENV"
+    - shell: bash
+      run: bash bench/windows/fetch.sh library x-asr kokoro
+    - shell: bash
+      run: python bench/windows/measure.py make fetched/kokoro-multi-lang-v1_1 sounds
+    - shell: bash
+      run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
+    # Windows may have another onnxruntime.dll, which counts unless there is one
+    # beside the program.
+    - shell: bash
+      run: |
+        cargo test --locked --features local --lib --test local --test x_asr --no-run --message-format=json > built.json
+        cargo build --locked --features local --example write_down --message-format=json >> built.json
+        python - <<'PY'
+        import glob, json, os, shutil
+        for line in open("built.json", encoding="utf-8"):
+            built = json.loads(line) if line.startswith("{") else {}
+            exe = built.get("executable")
+            if exe:
+                print(exe)
+                for dll in glob.glob("fetched/sherpa-onnx-*-shared-*/lib/*.dll"):
+                    shutil.copy(dll, os.path.dirname(exe))
+                if built["target"]["name"] == "write_down":
+                    open(os.environ["GITHUB_ENV"], "a", encoding="utf-8").write(f"WRITE_DOWN={exe}\n")
+        PY

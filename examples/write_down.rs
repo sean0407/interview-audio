@@ -19,7 +19,7 @@ mod own {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use anyhow::{Context, bail, ensure};
+    use anyhow::{Context, anyhow, bail, ensure};
     use interview_audio::{Engine, Heard, Lang, Result, engine};
 
     const RATE: usize = 48000;
@@ -31,20 +31,31 @@ mod own {
         let engine = engine::apple();
         #[cfg(windows)]
         let engine = engine::local_from(args.next().context("where is the model?")?);
-        let (folder, mut table) = (Path::new(&folder), String::new());
-        for line in std::fs::read_to_string(folder.join("list.tsv"))?.lines() {
-            let f: Vec<&str> = line.split('\t').collect();
-            let [wav, lang, _, begin, end, _] = f[..] else { bail!("list.tsv: {line}") };
-            let samples = sound(&folder.join(wav)).with_context(|| wav.to_string())?;
-            let lang = if lang == "zh-TW" { Lang::ZhTw } else { Lang::EnUs };
-            let (text, first, last) = hear(&*engine, &samples, lang).with_context(|| wav.to_string())?;
-            let since = |t: Option<f64>, of: &str| t.map_or("none".into(), |t| format!("{:.2}", t - of.parse::<f64>().unwrap_or(0.0)));
-            let (first, late) = (since(first, begin), since(last, end));
-            // Its computing isn't measured.
-            table += &format!("{wav}\t{first}\t{late}\t0\t{:.2}\t{text}\t{text}\n", samples.len() as f64 / RATE as f64);
-            eprintln!("{wav}: {text}");
-        }
-        Ok(std::fs::write(to, table)?)
+        let folder = Path::new(&folder);
+        let list = std::fs::read_to_string(folder.join("list.tsv"))?;
+        let clips: Vec<&str> = list.lines().collect();
+        // Two sides talk at the same time, as in a call and in measure.py.
+        let side = |of: usize| clips.iter().skip(of).step_by(2).map(|line| write_down(&*engine, folder, line)).collect::<Result<Vec<_>>>();
+        let (one, other) = std::thread::scope(|s| {
+            let one = s.spawn(|| side(0));
+            (side(1), one.join())
+        });
+        let mut table = [one?, other.map_err(|_| anyhow!("one side broke down"))??].concat();
+        table.sort();
+        Ok(std::fs::write(to, table.concat())?)
+    }
+
+    fn write_down(engine: &dyn Engine, folder: &Path, line: &str) -> Result<String> {
+        let f: Vec<&str> = line.split('\t').collect();
+        let [wav, lang, _, begin, end, _] = f[..] else { bail!("list.tsv: {line}") };
+        let samples = sound(&folder.join(wav)).with_context(|| wav.to_string())?;
+        let lang = if lang == "zh-TW" { Lang::ZhTw } else { Lang::EnUs };
+        let (text, first, last) = hear(engine, &samples, lang).with_context(|| wav.to_string())?;
+        let since = |t: Option<f64>, of: &str| t.map_or("none".into(), |t| format!("{:.2}", t - of.parse::<f64>().unwrap_or(0.0)));
+        let (first, late) = (since(first, begin), since(last, end));
+        eprintln!("{wav}: {text}");
+        // Its computing isn't measured.
+        Ok(format!("{wav}\t{first}\t{late}\tnone\t{:.2}\t{text}\t{text}\n", samples.len() as f64 / RATE as f64))
     }
 
     /// 16 bits, 48 kHz, mono, as `measure.py make` writes it.
@@ -65,9 +76,12 @@ mod own {
         let (mut text, mut before, mut when, start) = (Text::default(), String::new(), None, Instant::now());
         for (i, some) in samples.chunks(RATE / 10).enumerate() {
             let due = Duration::from_millis(100 * (i as u64 + 1));
-            std::thread::sleep(due.saturating_sub(start.elapsed()));
+            // Looks all the time, so that a word counts from when it is there.
+            while start.elapsed() < due {
+                look(&h.poll(), &mut text, &mut before, &mut when, start)?;
+                std::thread::sleep(Duration::from_millis(5));
+            }
             h.push(some)?;
-            look(&h.poll(), &mut text, &mut before, &mut when, start)?;
         }
         look(&h.finish(), &mut text, &mut before, &mut when, start)?;
         Ok((before, when.map(|w| w.0), when.map(|w| w.1)))

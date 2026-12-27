@@ -1,0 +1,235 @@
+//! An hour of talk on both sides, at its own speed, as an app would hear it:
+//! with pauses, a change of language in between, and nothing lost, said twice,
+//! late or piling up. By hand: the workflow "An hour of talk".
+
+use std::time::{Duration, Instant};
+
+use interview_audio::{Event, Input, Lang, Session, Speaker};
+
+use super::{EN, MINE, RATE, THEIRS, ZH, folder, none_lost, silence, wav, x_asr};
+
+/// Between two sentences, in seconds. The model takes 0.7 for an end.
+const PAUSES: [f64; 7] = [0.4, 1.6, 3.5, 0.9, 8.0, 2.2, 25.0];
+/// The language changes so many times less one.
+const BLOCKS: usize = 6;
+
+struct Said {
+    speaker: Speaker,
+    block: usize,
+    start: f64,
+    end: f64,
+    text: String,
+    /// Silence before and after it.
+    before: f64,
+    after: f64,
+}
+
+fn lang(block: usize) -> Lang {
+    if block % 2 == 0 { ZH } else { EN }
+}
+
+/// The sound of one side and what is said in it. The two sides never say the
+/// same: that would be an echo.
+fn talk(speaker: Speaker, block_secs: f64) -> (Vec<f32>, Vec<Said>) {
+    let sounds = folder("SPEECH_SOUNDS");
+    let texts = include_str!("../../bench/windows/clips.tsv");
+    let list = std::fs::read_to_string(sounds.join("list.tsv")).unwrap();
+    let clips: Vec<_> = list
+        .lines()
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .filter(|r| r[2].trim_start_matches(char::is_alphabetic).parse::<usize>().unwrap() % 2 == (speaker == MINE) as usize)
+        .map(|r| {
+            let text = texts.lines().map(|l| l.split('\t').collect::<Vec<_>>()).find(|t| t[0] == r[2]).unwrap()[2];
+            let (a, b): (f64, f64) = (r[3].parse().unwrap(), r[4].parse().unwrap());
+            let at = |t: f64| (t * RATE as f64) as usize;
+            (if r[1] == "zh-TW" { ZH } else { EN }, text, wav(&sounds.join(r[0]))[at(a)..at(b)].to_vec())
+        })
+        .collect();
+    let mut sound = silence((block_secs * BLOCKS as f64) as usize + 10);
+    let (mut said, mut n): (Vec<Said>, usize) = (vec![], (speaker == MINE) as usize * 3);
+    for block in 0..BLOCKS {
+        let of: Vec<_> = clips.iter().filter(|c| c.0 == lang(block)).collect();
+        let border = (block + 1) as f64 * block_secs;
+        let mut at = block as f64 * block_secs + 2.0 + n as f64 % 3.0;
+        loop {
+            let (_, text, samples) = of[n % of.len()];
+            let end = at + samples.len() as f64 / RATE as f64;
+            if end > border - 1.5 {
+                break;
+            }
+            let i = (at * RATE as f64) as usize;
+            sound[i..i + samples.len()].copy_from_slice(samples);
+            let before = at - said.last().map_or(0.0, |s| s.end);
+            if let Some(s) = said.last_mut() {
+                s.after = before;
+            }
+            said.push(Said { speaker, block, start: at, end, text: text.to_string(), before, after: 10.0 });
+            at = end + PAUSES[n % PAUSES.len()];
+            n += 1;
+        }
+    }
+    (sound, said)
+}
+
+/// As measure.py counts: each Chinese character, each word of others.
+fn tokens(text: &str) -> Vec<String> {
+    let mut all: Vec<String> = vec![String::new()];
+    for c in text.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            all.last_mut().unwrap().push(c);
+        } else {
+            all.push(if c.is_alphanumeric() { c.to_string() } else { String::new() });
+            all.push(String::new());
+        }
+    }
+    all.retain(|t| !t.is_empty());
+    all
+}
+
+/// Wrong tokens, and the most of them in a row that are missing or too many.
+fn compare(want: &[String], got: &[String]) -> (usize, usize, usize) {
+    let w = got.len() + 1;
+    let mut d = vec![0u32; (want.len() + 1) * w];
+    for i in 0..=want.len() {
+        for j in 0..w {
+            d[i * w + j] = match (i, j) {
+                (0, n) | (n, 0) => n as u32,
+                _ => (d[(i - 1) * w + j - 1] + (want[i - 1] != got[j - 1]) as u32).min(d[(i - 1) * w + j] + 1).min(d[i * w + j - 1] + 1),
+            };
+        }
+    }
+    let (mut i, mut j, mut run, mut most) = (want.len(), got.len(), [0; 2], [0; 2]);
+    while i + j > 0 {
+        let here = d[i * w + j];
+        if i > 0 && j > 0 && here == d[(i - 1) * w + j - 1] + (want[i - 1] != got[j - 1]) as u32 {
+            (i, j, run) = (i - 1, j - 1, [0; 2]);
+        } else if i > 0 && here == d[(i - 1) * w + j] + 1 {
+            (i, run) = (i - 1, [run[0] + 1, 0]);
+        } else {
+            (j, run) = (j - 1, [0, run[1] + 1]);
+        }
+        most = [most[0].max(run[0]), most[1].max(run[1])];
+    }
+    (d[want.len() * w + got.len()] as usize, most[0], most[1])
+}
+
+#[test]
+fn the_counting_is_right() {
+    let t = |s: &str| tokens(s);
+    assert_eq!(t("我用 PostgreSQL，3.5"), ["我", "用", "postgresql", "3", "5"]);
+    assert_eq!(compare(&t("一二三四"), &t("一二三四")), (0, 0, 0));
+    assert_eq!(compare(&t("一二三四"), &t("一四")), (2, 2, 0));
+    assert_eq!(compare(&t("一二三"), &t("一二三一二三")), (3, 0, 3));
+}
+
+/// What this process has asked for and not given back, in MB.
+fn memory() -> f64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        faults: u32,
+        /// The last is the private use.
+        rest: [usize; 9],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, to: *mut Counters, size: u32) -> i32;
+    }
+    let mut c = Counters { size: size_of::<Counters>() as u32, ..Default::default() };
+    // SAFETY: `c` is as long as it says, and of the documented form.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.size) };
+    assert!(ok != 0, "no numbers from Windows");
+    c.rest[8] as f64 / 1048576.0
+}
+
+#[test]
+#[ignore = "takes SPEECH_MINUTES, or an hour: the workflow \"An hour of talk\""]
+fn an_hour_of_talk() {
+    let minutes: f64 = std::env::var("SPEECH_MINUTES").map_or(60.0, |m| m.parse().unwrap());
+    let block_secs = minutes * 60.0 / BLOCKS as f64;
+    let ((theirs, a), (mine, b)) = (talk(THEIRS, block_secs), talk(MINE, block_secs));
+    let said: Vec<Said> = a.into_iter().chain(b).collect();
+    println!("{} sentences in {minutes} minutes", said.len());
+    drop(x_asr().open(ZH).map(|h| h.finish()));
+
+    let length = theirs.len() as f64 / RATE as f64;
+    let start = Instant::now();
+    let s = Session::start(Input::Samples { theirs, mine, realtime: true }, ZH, x_asr()).expect("start");
+    // Text, from, to, when it came.
+    let mut written: Vec<(Speaker, String, f64, f64, f64)> = vec![];
+    let (mut got, mut block, mut used) = (vec![], 0, vec![]);
+    let mut take = |e: Event, now: f64| match e {
+        Event::Final { speaker, text, span } => written.push((speaker, text, span.start, span.end, now)),
+        // What it had written since then is void.
+        Event::Lang { speaker, from, lang } => {
+            println!("{now:.1}: {speaker:?} in {lang:?} from {from:.1}");
+            written.retain(|w| w.0 != speaker || w.2 < from);
+        }
+        Event::Partial { .. } => {}
+        other => got.push(other),
+    };
+    while start.elapsed().as_secs_f64() < length {
+        if let Ok(e) = s.events().recv_timeout(Duration::from_millis(20)) {
+            take(e, start.elapsed().as_secs_f64());
+        }
+        let now = start.elapsed().as_secs_f64();
+        if block + 1 < BLOCKS && now >= (block + 1) as f64 * block_secs {
+            block += 1;
+            s.set_lang(lang(block));
+        }
+        if now >= used.len() as f64 * length / 60.0 {
+            used.push(memory());
+        }
+    }
+    let end = start.elapsed().as_secs_f64();
+    s.stop().into_iter().for_each(|e| take(e, end));
+    none_lost(&got);
+    println!("memory, MB: {:?}", used.iter().map(|m| m.round()).collect::<Vec<_>>());
+
+    let mut wrong = vec![];
+    let mut early = [None; 4];
+    for block in 0..BLOCKS {
+        for speaker in [THEIRS, MINE] {
+            let (from, to) = (block as f64 * block_secs, (block + 1) as f64 * block_secs);
+            let here: Vec<&Said> = said.iter().filter(|s| s.speaker == speaker && s.block == block).collect();
+            let mut finals: Vec<_> = written.iter().filter(|w| w.0 == speaker && w.2 >= from && w.2 < to).collect();
+            finals.sort_by(|a, b| a.2.total_cmp(&b.2));
+            let want = tokens(&here.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" "));
+            let have = tokens(&finals.iter().map(|w| w.1.as_str()).collect::<Vec<_>>().join(" "));
+            let (errors, missing, more) = compare(&want, &have);
+            let rate = errors as f64 / want.len().max(1) as f64;
+            // Where it says a sentence begins, and when it is settled.
+            let off: Vec<f64> = here.iter().filter(|s| s.before > 1.5).map(|s| finals.iter().map(|w| w.2 - s.start).min_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(f64::MAX)).collect();
+            let late: Vec<f64> = here
+                .iter()
+                .filter(|s| s.after > 3.4)
+                .map(|s| finals.iter().filter(|w| w.3 > s.start && w.3 < s.end + 1.0).map(|w| w.4 - s.end).fold(f64::MIN, f64::max))
+                .collect();
+            let mean = off.iter().sum::<f64>() / off.len().max(1) as f64;
+            let most = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            println!(
+                "block {block} {speaker:?}: {} sentences, {:.1}% of {} tokens wrong, at most {missing} missing and {more} too many in a row; begins {mean:+.2} s off, at most {:.2}; settled at most {:.2} s after its end",
+                here.len(), rate * 100.0, want.len(), most(&off), late.iter().fold(f64::MIN, |m, x| m.max(*x))
+            );
+            if rate > 0.2 || missing >= 8 || more >= 8 {
+                wrong.push(format!("block {block} {speaker:?}: words lost or said twice\nwant {want:?}\nhave {:?}", finals.iter().map(|w| (&w.1, w.2, w.3)).collect::<Vec<_>>()));
+            }
+            let first = *early[(speaker == MINE) as usize * 2 + block % 2].get_or_insert(mean);
+            if most(&off) > 1.0 || (mean - first).abs() > 0.15 {
+                wrong.push(format!("block {block} {speaker:?}: its times drift: {off:.2?}"));
+            }
+            if late.iter().any(|l| !(0.0..3.0).contains(l)) {
+                wrong.push(format!("block {block} {speaker:?}: settled too late or never: {late:.2?}"));
+            }
+        }
+    }
+    // The first minutes fill what is kept anyway.
+    let growth = used.last().unwrap() - used[used.len() / 6];
+    println!("memory grew by {growth:.0} MB after the first sixth");
+    if growth > 100.0 {
+        wrong.push(format!("memory grew by {growth:.0} MB"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}

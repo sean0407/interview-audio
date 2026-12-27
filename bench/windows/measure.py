@@ -2,8 +2,7 @@
 needs, what it found and what that is worth is in README.md.
 
   measure.py make   KOKORO OUT         speak clips.tsv: OUT/*.wav, OUT/list.tsv
-  measure.py say    OUT                the same with the voices of a Mac
-  measure.py hear   KIND MODEL OUT TO  KIND: x-asr or qwen; TO: a .tsv
+  measure.py hear   QWEN OUT TO        what Qwen3-ASR makes of it; TO: a .tsv
   measure.py report OUT TO...          each TO, for what is in OUT
   measure.py score  OUT BASE TO [BUT]  TO against BASE, for the same sounds;
                                        BUT: terms to leave out, "m01:RAG,p02:x"
@@ -12,10 +11,10 @@ needs, what it found and what that is worth is in README.md.
 list.tsv has: wav, language, clip, where the speech starts and ends (seconds),
 words the voice can't say. Every .tsv of a model has: wav, seconds from the
 start of the speech to the first word written, from its end to the last one,
-seconds of computing, seconds of sound, text, and the text before it was
+seconds of computing or none, seconds of sound, text, and the text before it was
 changed to the characters of Taiwan.
 """
-import array, itertools, os, random, re, subprocess, sys, threading, time, unicodedata, wave
+import array, itertools, os, random, re, sys, threading, time, unicodedata, wave
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -80,21 +79,6 @@ def make(kokoro, out):
     write(out / "list.tsv", table)
 
 
-def say(out):
-    out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
-    there = subprocess.run(["say", "-v", "?"], capture_output=True, text=True, check=True).stdout.splitlines()
-    table = []
-    for name, lang, text, _ in rows(HERE / "clips.tsv"):
-        for who in ["Meijia", "Flo", "Reed", "Sandy"] if lang == "zh-TW" else ["Samantha", "Flo", "Reed"]:
-            line = next(l for l in there if l.startswith(who + " ") and lang.replace("-", "_") in l)
-            voice = line.split(lang.replace("-", "_"))[0].strip()
-            wav = out / "say.wav"
-            subprocess.run(["say", "-v", voice, "--data-format=LEI16@48000", "-o", wav, text], check=True)
-            table.append(keep(out, name, lang, who, sound(wav).tolist(), []))
-    write(out / "list.tsv", table)
-
-
 def keep(out, name, lang, voice, samples, missing):
     samples = [0.0] * (RATE // 2) + samples + [0.0] * (3 * RATE)
     loud = [i for i, v in enumerate(samples) if abs(v) > LOUD]
@@ -113,27 +97,6 @@ def sound(path):
 
 
 # ---- a model, at the speed of talk ----
-
-class XAsr:
-    def __init__(self, d, threads):
-        import sherpa_onnx as so
-        f = lambda name: str(Path(d) / name)
-        self.r = so.OnlineRecognizer.from_transducer(tokens=f("tokens.txt"), encoder=f("encoder.int8.onnx"), decoder=f("decoder.onnx"), joiner=f("joiner.int8.onnx"), num_threads=threads)
-
-    def stream(self):
-        return XAsrStream(self.r)
-
-
-class XAsrStream:
-    def __init__(self, r):
-        self.r, self.s = r, r.create_stream()
-
-    def hear(self, some):
-        self.s.accept_waveform(RATE, some)
-        while self.r.is_ready(self.s):
-            self.r.decode_stream(self.s)
-        return self.r.get_result(self.s)
-
 
 class Qwen:
     def __init__(self, d, threads):
@@ -205,11 +168,11 @@ def peak_memory():
     return f"{m.peak / 2**20:.0f} MB" if ok else "?"
 
 
-def hear(kind, d, out, to):
+def hear(d, out, to):
     import opencc
-    print(f"## {kind}\nmost memory before the model: {peak_memory()}  ")
+    print(f"most memory before the model: {peak_memory()}  ")
     t = time.perf_counter()
-    model = {"x-asr": XAsr, "qwen": Qwen}[kind](d, 2)
+    model = Qwen(d, 2)
     print(f"loading: {time.perf_counter() - t:.1f} s, {os.cpu_count()} processors, memory then: {peak_memory()}  ")
     clips, table, failed = rows(Path(out) / "list.tsv"), [], []
     # Two sides talk at the same time, as in a call.
@@ -218,7 +181,7 @@ def hear(kind, d, out, to):
     [s.join() for s in sides]
     if failed:
         raise failed[0]
-    taiwan = opencc.OpenCC("s2twp")
+    taiwan = opencc.OpenCC("s2tw")  # Only the characters, as the engine does it.
     write(to, sorted((*r[:5], taiwan.convert(r[5]), r[5]) for r in table))
     print(f"most memory: {peak_memory()}")
 
@@ -265,7 +228,7 @@ def judge(out, path, but=()):
         first, late = (float("inf") if v == "none" else float(v) for v in (first, late))
         missed = [t for t in terms if not has(text, t)]
         want = [t for t in tokens(want) if t not in unsaid]
-        result[wav] = (len(terms) - len(missed), len(terms), errors(want, tokens(text)), len(want), first, late, float(busy), float(secs), missed)
+        result[wav] = (len(terms) - len(missed), len(terms), errors(want, tokens(text)), len(want), first, late, None if busy == "none" else float(busy), float(secs), missed)
     return result
 
 
@@ -307,7 +270,8 @@ def report(out, *paths):
             print(f"| voice {v[:-4]} | {rate(p, 0, 1):.1f}% | {sum(r[1] for r in p)} | | {rate(p, 2, 3):.1f}% |")
         print(f"\nfirst word after the start of speech: {spread(r[4] for r in one.values())}  ")
         print(f"last word after the end of speech: {spread(r[5] for r in one.values())}  ")
-        print(f"computing per second of sound: {rate(one.values(), 6, 7) / 100:.3f}  ")
+        if all(r[6] is not None for r in one.values()):
+            print(f"computing per second of sound: {rate(one.values(), 6, 7) / 100:.3f}  ")
         before_taiwan(out, path)
         count = {}
         for wav, r in one.items():
@@ -388,7 +352,7 @@ def check():
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
-    what = {"make": make, "hear": hear, "score": score, "say": say, "report": report, "check": check}
+    what = {"make": make, "hear": hear, "score": score, "report": report, "check": check}
     if len(sys.argv) < 2 or sys.argv[1] not in what:
         sys.exit(__doc__)
     what[sys.argv[1]](*sys.argv[2:])

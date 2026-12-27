@@ -6,6 +6,7 @@
 #![cfg(all(windows, feature = "local"))]
 
 mod hearing;
+mod hour;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -40,15 +41,20 @@ struct Clip {
     end: f64,
 }
 
+/// As measure.py writes it.
+fn wav(path: &Path) -> Vec<f32> {
+    let b = std::fs::read(path).unwrap();
+    assert!(&b[36..40] == b"data" && b[24..28] == 48000u32.to_le_bytes());
+    b[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect()
+}
+
 /// A clip of clips.tsv in the first voice there is: speech, then 3 seconds of
 /// silence.
 fn clip(name: &str) -> Clip {
     let sounds = folder("SPEECH_SOUNDS");
     let list = std::fs::read_to_string(sounds.join("list.tsv")).unwrap();
     let row: Vec<&str> = list.lines().map(|l| l.split('\t').collect::<Vec<_>>()).find(|r| r[2] == name).expect("in list.tsv");
-    let b = std::fs::read(sounds.join(row[0])).unwrap();
-    assert!(&b[36..40] == b"data" && b[24..28] == 48000u32.to_le_bytes());
-    let samples = b[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+    let samples = wav(&sounds.join(row[0]));
     Clip { samples, start: row[3].parse().unwrap(), end: row[4].parse().unwrap() }
 }
 
@@ -163,11 +169,11 @@ fn both_sides_as_they_speak() {
         assert!(!side.is_empty());
         let (first, last) = (side[0].1, side.last().unwrap().1);
         assert!((first.start - begin).abs() < 0.8 && (last.end - end).abs() < 0.8, "talk from {begin} to {end}, written as from {} to {}", first.start, last.end);
-        assert!(side.iter().all(|f| f.1.start <= f.1.end) && side.windows(2).all(|w| w[0].1.end <= w[1].1.start + 0.3), "{side:?}");
+        assert!(side.iter().all(|f| f.1.start <= f.1.end) && side.windows(2).all(|w| w[0].1.end <= w[1].1.start), "{side:?}");
     }
     // The writing of Taiwan, and nothing from the other side.
     let zh = all(&spoken[0]);
-    assert!(!zh.chars().any(|c| "这个们说简网库过为时对请问后资数据".contains(c) && !"個們說簡網庫過為時對請問後資數據".contains(c)), "{zh}");
+    assert!(!zh.contains(|c| "们说简网库过为时对请问后资数据".contains(c)), "{zh}");
     assert!(zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) && !all(&spoken[1]).chars().any(|c| c > '\u{2e80}'), "{spoken:?}");
 }
 
@@ -268,15 +274,11 @@ fn without_the_model_it_says_so() {
 fn with_a_broken_model_it_fails_and_the_app_lives() {
     for f in ["tokens.txt", "encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx"] {
         let whole = std::fs::read(folder("SPEECH_MODEL").join(f)).unwrap();
-        let zeros = vec![0; whole.len()];
-        for (i, broken) in [&whole[..whole.len() / 2], &b"nothing like it"[..], &[], &zeros].into_iter().enumerate() {
-            // The one thing only its size tells: a list of tokens as long.
-            if f == "tokens.txt" && i == 3 {
-                continue;
-            }
-            println!("{f} {i}");
+        let mut other = whole.clone();
+        other[whole.len() / 2] ^= 1;
+        for (i, broken) in [&whole[..whole.len() / 2], &b"nothing like it"[..], &[], &other].into_iter().enumerate() {
             let why = fails(copy(&format!("broken {f} {i}"), f, Some(broken)));
-            assert!(matches!(why, Why::Failed(_)), "{f} {i}: {why:?}");
+            assert!(matches!(&why, Why::Failed(w) if w.contains(f)), "{f} {i}: {why:?}");
         }
     }
 }

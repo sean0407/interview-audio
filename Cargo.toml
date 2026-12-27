@@ -9,7 +9,7 @@ publish = false
 # `engine::local` on Windows; elsewhere it changes nothing. How to build with it
 # is in bench/windows/README.md: sherpa-onnx takes a library from its makers.
 [features]
-local = ["dep:sherpa-onnx", "dep:ferrous-opencc"]
+local = ["dep:sherpa-onnx", "dep:sherpa-onnx-sys", "dep:ferrous-opencc", "dep:sha2"]
 
 [dependencies]
 anyhow = "1"
@@ -17,6 +17,12 @@ anyhow = "1"
 [target.'cfg(windows)'.dependencies]
 ferrous-opencc = { version = "=0.4.0", default-features = false, features = ["s2t-conversion"], optional = true }
 sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["shared"], optional = true }
+# Not used itself: with it build.rs runs after its build, whose library it checks.
+sherpa-onnx-sys = { version = "=2.0.4", default-features = false, features = ["shared"], optional = true }
+sha2 = { version = "0.11", optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+sha2 = { version = "0.11", optional = true }
 
 # The same versions as OpenIV.
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -571,7 +571,9 @@ dependencies = [
  "objc2-core-media",
  "objc2-foundation",
  "objc2-screen-capture-kit",
+ "sha2",
  "sherpa-onnx",
+ "sherpa-onnx-sys",
 ]
 
 [[package]]
