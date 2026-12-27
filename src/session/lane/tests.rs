@@ -80,6 +80,10 @@ struct MadeEar {
 }
 
 impl Engine for Made {
+    fn load_timeout(&self) -> Duration {
+        FOREVER
+    }
+
     fn catch_up_timeout(&self) -> Duration {
         if lock(&self.0).hurry { Duration::ZERO } else { FOREVER }
     }
@@ -233,20 +237,18 @@ impl Side {
         self.sink.give(sound, &self.lane.shared);
     }
 
-    /// One turn, with some sound so that it needn't wait for any.
-    fn turn(&mut self) -> Result<bool, Why> {
-        self.give(1);
-        self.lane.turn()
-    }
-
     /// Until it has seen to all that can happen now.
     fn settle(&mut self) -> Result<(), Why> {
         let t = Instant::now();
+        let mut some = 1;
         loop {
             // Asks, sees it open, is told that it is ready, and has caught up.
             for _ in 0..4 {
-                self.turn()?;
+                self.give(some);
+                self.lane.turn()?;
             }
+            // However long it takes to open, no more sound comes meanwhile.
+            some = 0;
             let gates = lock(&self.world).gates;
             let due = |c: &Option<Coming>| c.as_ref().is_some_and(|c| matches!(c.stage, Stage::Opening(_)) && gates[c.lang as usize] != Gate::Shut);
             if !due(&self.lane.first) && !due(&self.lane.next) {
@@ -472,7 +474,7 @@ fn the_language_that_is_wanted_at_the_end_comes_first() {
         side.step(step).unwrap();
     }
     *lock(&side.lane.shared.want) = (2, ZhTw);
-    side.lane.shared.ending.set((Instant::now(), true)).unwrap();
+    side.lane.shared.ending.set((Instant::now() + FOREVER, true)).unwrap();
     side.end().unwrap();
     let got = side.close();
     assert!(side.missing(&got) == 0 && !got.iter().any(|e| matches!(e, Event::Lang { .. } | Event::Lost { .. })), "{got:?}");
@@ -491,11 +493,17 @@ fn a_change_loses_nothing_where_nobody_spoke() {
         side.lane.turn().unwrap();
     }
     side.lane.writes = None;
-    for step in [Step::Gate(EnUs, Gate::Opens), Step::Ready(EnUs), Step::Ask(EnUs)] {
-        side.step(step).unwrap();
+    // No sound comes while it opens: that would be faster than anybody talks.
+    lock(&side.world).gates[EnUs as usize] = Gate::Opens;
+    lock(&side.world).ready[EnUs as usize] = true;
+    *lock(&side.lane.shared.want) = (1, EnUs);
+    let t = Instant::now();
+    while side.lane.lang != EnUs {
+        assert!(t.elapsed() < FOREVER);
+        side.lane.turn().unwrap();
     }
-    assert!(side.lane.lang == EnUs && side.lane.base > 0.0, "English begins at {}", side.lane.base);
-    side.lane.shared.ending.set((Instant::now(), true)).unwrap();
+    assert!(side.lane.base > 0.0, "English begins at {}", side.lane.base);
+    side.lane.shared.ending.set((Instant::now() + FOREVER, true)).unwrap();
     side.end().unwrap();
     let got = side.close();
     assert!(side.missing(&got) == 0 && !got.iter().any(|e| matches!(e, Event::Lost { .. })), "{got:?}");
