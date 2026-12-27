@@ -175,6 +175,55 @@ fn the_new_language_goes_on_from_a_broken_old_one() {
     assert_eq!(own, ["一", "->", "one", "two"], "{got:?}");
 }
 
+/// The first model took half a minute, and is still hearing what waited for it
+/// when another language is asked for: all of that is still heard.
+#[test]
+fn changing_the_language_leaves_nothing_of_what_waited() {
+    let line = |lang, at, text: &str, start, end| Line { speaker: Speaker::Theirs, lang, ..mine(at, text, start, end) };
+    let engine = fake(Script {
+        zh: Model { ready_after: Duration::from_millis(500), ..Model::default() },
+        lines: vec![line(Lang::ZhTw, 2.0, "一", 1.0, 1.9), line(Lang::ZhTw, 16.0, "二", 15.0, 15.9), line(Lang::EnUs, 39.0, "three", 38.0, 38.9)],
+        ..Script::default()
+    });
+    let shared = Arc::new(Shared { out: Outbox::default(), want: Mutex::new((0, Lang::ZhTw)), ending: OnceLock::new(), theirs: Mutex::new(Theirs::new(Lang::ZhTw)) });
+    let (to, sound) = sync_channel(4000);
+    voice(Speaker::Theirs, 40.0).chunks(FRAME).for_each(|s| to.send(s.to_vec()).unwrap());
+    let lane = Lane::new(Speaker::Theirs, Lang::ZhTw, engine, shared.clone(), sound, Arc::default(), false, channel().0);
+    let (tx, events) = channel();
+    let (pumped, all) = sync_channel(CHANNEL);
+    let s = shared.clone();
+    std::thread::spawn(move || s.out.pump(pumped));
+    std::thread::spawn(move || all.iter().for_each(|e| tx.send(e).unwrap()));
+    std::thread::spawn(move || lane.live());
+    let mut got = vec![];
+    while !text(&got, "three") {
+        let e = events.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{got:?}"));
+        if matches!(e, Event::Ready(_)) {
+            *lock(&shared.want) = (1, Lang::EnUs);
+        }
+        got.push(e);
+    }
+    let _ = shared.ending.set((Instant::now(), false));
+    shared.out.send(Event::Stopped);
+    assert!(text(&got, "一") && text(&got, "二"), "{got:?}");
+    drop(to);
+}
+
+/// Chinese broke, and English hears nothing for so long that the old words are
+/// out of reach: it takes over, and what it says of the time between counts.
+#[test]
+fn words_after_the_old_one_broke_are_not_too_old() {
+    let partial = Line { what: What::Partial("二".into(), Span { start: 0.55, end: 0.9 }), ..mine(1.0, "", 0.0, 0.0) };
+    let en = |at, text: &str, start, end| Line { lang: Lang::EnUs, ..mine(at, text, start, end) };
+    let s = begin(Odd::Breaks, vec![mine(0.6, "一", 0.1, 0.5), partial, en(12.0, "both", 0.1, 0.9), en(12.0, "two", 1.0, 1.5), en(12.0, "three", 11.0, 11.5)]);
+    let mut got = vec![];
+    wait(&s, &mut got, 20.0, |got| text(got, "一"));
+    s.set_lang(Lang::EnUs);
+    got.extend(events_until(s, 20.0, |got| text(got, "three")));
+    let own: Vec<_> = got.iter().filter_map(|e| if let Event::Final { text, .. } = e { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(own, ["一", "二", "two", "three"], "{got:?}");
+}
+
 /// English always has new words, but two seconds late: it takes over in time,
 /// and no sentence is missing or there twice.
 #[test]
@@ -203,7 +252,8 @@ fn a_language_that_is_always_behind_takes_over_after_a_while() {
     for (i, e) in got.iter().enumerate() {
         if let Event::Final { text, span, .. } = e {
             assert_eq!(*text, n.to_string(), "{got:?}");
-            assert!(span.start >= last && (i < at) == (span.start < from), "{got:?}");
+            assert!(span.start >= last && (i > at || span.start < from), "{got:?}");
+            assert!((span.start - (n as f64 * 0.5 + 0.05)).abs() < 0.01, "not when it was said: {got:?}");
             (last, n) = (span.end, n + 1);
         }
     }
@@ -302,6 +352,7 @@ fn answers_are_kept_but_not_without_end() {
     from.recv_timeout(Duration::from_secs(5)).expect("it ends");
     let got: Vec<_> = rx.iter().collect();
     assert!(got.len() <= 10_000, "{}", got.len());
+    assert_eq!(count(&got, |e| matches!(e, Event::LangFailed { .. })), got.len() - 2, "words go before answers");
     assert!(matches!(got[got.len() - 2..], [Event::Lost { .. }, Event::Stopped]));
 }
 

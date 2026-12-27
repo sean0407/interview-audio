@@ -14,25 +14,37 @@ const HOLD: usize = 12;
 /// Pieces that are compared: at least 3 seconds, at most 10.
 const ENOUGH: usize = 150;
 const MOST: usize = 500;
-/// What was measured counts for a minute of their talk.
-const LASTS: usize = 3000;
+/// How often that is done: every half second of their talk.
+const OFTEN: usize = 25;
+/// Pieces for which an echo that was measured counts: 2 minutes.
+const LASTS: usize = 6000;
 /// How much both have to go up and down together, for 1. Two people who talk at
 /// the same time get to 0.65 in ten hours, an echo to 0.8 and more.
 const ALIKE: f32 = 0.7;
+/// Below this in the last 3 seconds, `MISSES` times in a row, there is no echo
+/// any more: the person has put on headphones.
+const UNLIKE: f32 = 0.5;
+const MISSES: usize = 4;
+/// In so many of them the microphone then hears much less than the echo.
+const LESS: usize = ENOUGH / 10;
 /// The microphone's loudness below which nobody would understand a word.
 const FAINT: f32 = 0.0005;
 
+/// What was played lately, the last first, and the microphone's loudness.
+type Both = ([f32; LATE], f32);
+
 pub(super) struct Gate {
     /// How loud the computer plays, fading like a room's echo does; and
-    /// lately, the last first, as loudspeakers may be late.
+    /// lately, as loudspeakers may be late.
     played: f32,
     lately: [f32; LATE],
-    /// `lately` and the microphone's loudness, while something played.
-    both: VecDeque<([f32; LATE], f32)>,
+    /// While something played.
+    both: VecDeque<Both>,
     fresh: usize,
+    misses: usize,
     /// How loud what is played gets to the microphone, for 1.
     echo: f32,
-    /// Pieces of their talk for which that counts.
+    /// Pieces for which that still counts.
     leaks: usize,
     /// Pieces that still pass after the voice.
     open: usize,
@@ -42,33 +54,42 @@ fn rms(s: &[f32]) -> f32 {
     (s.iter().map(|v| v * v).sum::<f32>() / s.len().max(1) as f32).sqrt()
 }
 
+fn loudest(played: &[f32; LATE]) -> f32 {
+    played.iter().fold(0.0, |m, v| m.max(*v))
+}
+
 impl Gate {
     pub fn new() -> Gate {
-        Gate { played: 0.0, lately: [0.0; LATE], both: VecDeque::new(), fresh: 0, echo: 0.0, leaks: 0, open: 0 }
+        Gate { played: 0.0, lately: [0.0; LATE], both: VecDeque::new(), fresh: 0, misses: 0, echo: 0.0, leaks: 0, open: 0 }
     }
 
     /// The same 20 ms of both sides: the loudspeakers' part of `mine` becomes
-    /// silent, the rest stays as it is. Whether it has just measured that the
-    /// microphone hears them.
-    pub fn pass(&mut self, theirs: &[f32], mine: &mut [f32]) -> bool {
+    /// silent, the rest stays as it is. Says so when it has just measured that
+    /// the microphone hears them, or that it doesn't any more.
+    pub fn pass(&mut self, theirs: &[f32], mine: &mut [f32]) -> Option<bool> {
         self.lately.rotate_right(1);
         self.lately[0] = rms(theirs);
-        let loudest = self.lately.iter().fold(0.0f32, |m, v| m.max(*v));
         // An echo is gone after about half a second.
-        self.played = loudest.max(self.played * 0.85);
+        self.played = loudest(&self.lately).max(self.played * 0.85);
+        if self.leaks > 0 {
+            self.leaks -= 1;
+            if self.leaks == 0 {
+                // It has to be measured anew.
+                self.both.clear();
+            }
+        }
 
         let loud = rms(mine);
-        let mut measured = false;
-        if loudest > 0.004 {
+        let mut found = None;
+        if loudest(&self.lately) > 0.004 {
             self.both.push_back((self.lately, loud));
             if self.both.len() > MOST {
                 self.both.pop_front();
             }
-            self.leaks = self.leaks.saturating_sub(1);
             self.fresh += 1;
-            if self.fresh >= 25 && self.both.len() >= ENOUGH {
+            if self.fresh >= OFTEN && self.both.len() >= ENOUGH {
                 self.fresh = 0;
-                measured = self.measure();
+                found = self.measure();
             }
         }
 
@@ -80,38 +101,62 @@ impl Gate {
         if self.open == 0 {
             mine.fill(0.0);
         }
-        measured
+        found
     }
 
-    fn measure(&mut self) -> bool {
-        let n = self.both.len() as f32;
-        // As the ear hears it, and a loud word of the person counts no more than
-        // the loudest echo, or it would outweigh all the rest.
-        let ear = |loud: f32| (loud + 0.001).ln();
-        let mut louds: Vec<f32> = self.both.iter().map(|b| b.1).collect();
-        let at = louds.len() * 8 / 10;
-        let most = *louds.select_nth_unstable_by(at, f32::total_cmp).1;
-        let mine = |b: &([f32; LATE], f32)| ear(b.1.min(most));
-        let mean = self.both.iter().map(mine).sum::<f32>() / n;
-        let alike = (0..LATE).map(|late| {
-            let theirs = self.both.iter().map(|b| ear(b.0[late])).sum::<f32>() / n;
-            let (mut tt, mut mm, mut tm) = (0.0, 0.0, 0.0);
-            for (t, m) in self.both.iter().map(|b| (ear(b.0[late]) - theirs, mine(b) - mean)) {
-                (tt, mm, tm) = (tt + t * t, mm + m * m, tm + t * m);
+    fn measure(&mut self) -> Option<bool> {
+        let echo = self.echo;
+        let all = self.both.make_contiguous();
+        let last = &all[all.len() - ENOUGH..];
+        // An echo only adds to what the person says: where the microphone hears
+        // much less than it, there is none.
+        let less = last.iter().filter(|b| b.1 < 0.3 * echo * loudest(&b.0)).count();
+        if self.leaks > 0 && alike(last) < UNLIKE && less >= LESS {
+            self.misses += 1;
+            if self.misses < MISSES {
+                return None;
             }
-            tm / (tt * mm).sqrt()
-        });
-        // NaN if one of them is constant.
-        if mean < ear(FAINT) || !alike.fold(0.0f32, f32::max).ge(&ALIKE) {
-            return false;
+            // What was before says nothing about now.
+            (self.leaks, self.misses) = (0, 0);
+            self.both.clear();
+            return Some(false);
         }
-        let loudest = |b: &[f32; LATE]| b.iter().fold(0.0f32, |m, v| m.max(*v));
-        let mut ratios: Vec<f32> = self.both.iter().map(|b| b.1 / loudest(&b.0)).collect();
+        self.misses = 0;
+        if alike(all) < ALIKE {
+            return None;
+        }
+        let mut ratios: Vec<f32> = all.iter().map(|b| b.1 / loudest(&b.0)).collect();
         let at = ratios.len() * 6 / 10;
         self.echo = *ratios.select_nth_unstable_by(at, f32::total_cmp).1;
         self.leaks = LASTS;
-        true
+        Some(true)
     }
+}
+
+/// How much both go up and down together, for the lateness that fits best.
+fn alike(both: &[Both]) -> f32 {
+    let n = both.len() as f32;
+    // As the ear hears it, and a loud word of the person counts no more than
+    // the loudest echo, or it would outweigh all the rest.
+    let ear = |loud: f32| (loud + 0.001).ln();
+    let mut louds: Vec<f32> = both.iter().map(|b| b.1).collect();
+    let at = louds.len() * 8 / 10;
+    let most = *louds.select_nth_unstable_by(at, f32::total_cmp).1;
+    let mine = |b: &Both| ear(b.1.min(most));
+    let mean = both.iter().map(mine).sum::<f32>() / n;
+    if mean < ear(FAINT) {
+        return 0.0;
+    }
+    let at = |late: usize| {
+        let theirs = both.iter().map(|b| ear(b.0[late])).sum::<f32>() / n;
+        let (mut tt, mut mm, mut tm) = (0.0, 0.0, 0.0);
+        for (t, m) in both.iter().map(|b| (ear(b.0[late]) - theirs, mine(b) - mean)) {
+            (tt, mm, tm) = (tt + t * t, mm + m * m, tm + t * m);
+        }
+        // NaN if one of them is constant, which `max` leaves out.
+        tm / (tt * mm).sqrt()
+    };
+    (0..LATE).map(at).fold(0.0, f32::max)
 }
 
 #[cfg(test)]
@@ -161,7 +206,7 @@ mod tests {
         let mut out = mic.to_vec();
         let mut measured = false;
         for (s, m) in system.chunks(FRAME).zip(out.chunks_mut(FRAME)) {
-            measured |= g.pass(s, m);
+            measured |= g.pass(s, m) == Some(true);
         }
         assert!(out.iter().zip(mic).all(|(o, m)| *o == 0.0 || o == m), "changed, not silenced");
         (out, measured)
@@ -212,6 +257,34 @@ mod tests {
                 add(&mut mic, at, talk(0.5, 0.15, seed + 200));
             }
             assert!(pass(&system, &mic).1, "{seed}");
+        }
+    }
+
+    /// Then all that the person says passes, however softly; till then talking
+    /// for long over the loudspeakers doesn't look like that.
+    #[test]
+    fn headphones_are_noticed() {
+        for seed in 1..10 {
+            let system = talk(40.0, 0.2, seed);
+            let mut mic = room(&system, 0.15, 0);
+            mic[20 * RATE as usize..].fill(0.0);
+            add(&mut mic, 0.0, talk(40.0, 0.0005, seed + 100));
+            add(&mut mic, 10.0, talk(5.0, 0.15, seed + 200));
+            add(&mut mic, 20.0, talk(20.0, 0.03, seed + 300));
+            let (out, _) = pass(&system, &mic);
+            assert!(part(&out, 15.5, 20.0) < 0.05, "{seed}");
+            assert_eq!(part(&out, 30.0, 40.0), 1.0, "{seed}");
+        }
+    }
+
+    #[test]
+    fn what_was_measured_counts_for_two_minutes() {
+        for (secs, passes) in [(100.0, 0.0), (125.0, 1.0)] {
+            let system = [talk(10.0, 0.2, 1), vec![0.0; (secs * RATE) as usize], talk(1.0, 0.2, 2)].concat();
+            let mut mic = room(&system, 0.15, 0);
+            add(&mut mic, 0.0, talk(secs + 11.0, 0.0005, 4));
+            let (out, _) = pass(&system, &mic);
+            assert_eq!(part(&out, secs + 10.4, secs + 10.9), passes, "after {secs}");
         }
     }
 

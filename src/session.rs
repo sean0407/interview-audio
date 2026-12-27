@@ -31,12 +31,16 @@ const TICK: Duration = Duration::from_millis(20);
 /// Pieces of sound on their way to a side, about 10 seconds; a test needn't
 /// wait that long until it is full.
 const QUEUE: usize = if cfg!(test) { 200 } else { 512 };
-/// How long `start` waits for a side to open.
-const OPEN: Duration = Duration::from_secs(5);
+/// `start` waits for a side to open, 10 seconds with what is around it.
+const OPEN: Duration = Duration::from_millis(9500);
+/// A side that doesn't keep up has this long to hand over what it understood.
+const STUCK: Duration = Duration::from_secs(2);
 /// `stop` returns within 5 seconds: `finish` has 4. A bit before, no words wait
 /// for anything any more. Dropping it takes at most 2.
-const CLOSE: Duration = Duration::from_millis(4900);
-const LAST_WORDS: Duration = Duration::from_millis(4600);
+const LAST_WORDS: Duration = Duration::from_millis(4500);
+const CLOSE: Duration = Duration::from_millis(4750);
+/// Until then the events are collected.
+const RETURN: Duration = Duration::from_millis(4950);
 const DROP: Duration = Duration::from_millis(1900);
 
 /// Text on the shared timeline; `settled`: a `Final`, which may be empty.
@@ -100,13 +104,14 @@ impl Session {
         let (opened, opening) = channel();
         let side = |speaker| -> Result<Sink> {
             let (to, sound) = sync_channel(QUEUE);
-            let lane = Lane::new(speaker, lang, engine.clone(), shared.clone(), sound, !realtime, opened.clone());
+            let behind = Arc::new(OnceLock::new());
+            let lane = Lane::new(speaker, lang, engine.clone(), shared.clone(), sound, behind.clone(), !realtime, opened.clone());
             let working = working.clone();
             spawn("listening", move || {
                 lane.live();
                 drop(working);
             })?;
-            Ok(Sink { speaker, to: Some(to), patient: !realtime })
+            Ok(Sink { speaker, to: Some(to), behind, patient: !realtime })
         };
         let sinks = (side(Speaker::Theirs)?, side(Speaker::Mine)?);
         drop(opened);
@@ -119,9 +124,9 @@ impl Session {
         loop {
             match opening.recv_timeout(OPEN.saturating_sub(t0.elapsed())) {
                 Ok(Err(why)) => failed.push(why),
-                // One is enough. The other, or both if they take that long,
-                // may still turn out `Lost`.
-                Ok(Ok(())) | Err(RecvTimeoutError::Timeout) => return Ok(session),
+                // One is enough. The other may still turn out `Lost`.
+                Ok(Ok(())) => return Ok(session),
+                Err(RecvTimeoutError::Timeout) => bail!("the transcriber takes too long to open"),
                 Err(RecvTimeoutError::Disconnected) => bail!("neither side can be transcribed: {}", failed.join("; ")),
             }
         }
@@ -143,11 +148,20 @@ impl Session {
     /// Does nothing the second time.
     fn close(&self, last_words: bool) -> Vec<Event> {
         let (since, _) = *self.shared.ending.get_or_init(|| (Instant::now(), last_words));
+        let left = |limit: Duration| limit.saturating_sub(since.elapsed());
         // Nothing is ever sent. What is stuck goes on without us.
-        let limit = if last_words { CLOSE } else { DROP };
-        let _ = self.done.recv_timeout(limit.saturating_sub(since.elapsed()));
+        let _ = self.done.recv_timeout(left(if last_words { CLOSE } else { DROP }));
         self.shared.out.send(Event::Stopped);
-        self.events.iter().collect()
+        let mut got = vec![];
+        if last_words {
+            while let Ok(e) = self.events.recv_timeout(left(RETURN)) {
+                got.push(e);
+            }
+            if got.last() != Some(&Event::Stopped) {
+                got.push(Event::Stopped);
+            }
+        }
+        got
     }
 }
 
@@ -161,11 +175,21 @@ impl Drop for Session {
 struct Sink {
     speaker: Speaker,
     to: Option<SyncSender<Vec<f32>>>,
+    /// Since when it doesn't keep up and gets no more. The side itself says that
+    /// it is `Lost`, after what it still has to say.
+    behind: Arc<OnceLock<Instant>>,
     /// Sound that can wait.
     patient: bool,
 }
 
 impl Sink {
+    /// It is `Lost` even if it is stuck for good.
+    fn check(&self, shared: &Shared) {
+        if self.behind.get().is_some_and(|t| t.elapsed() >= STUCK) {
+            shared.out.send(Event::Lost { speaker: self.speaker, why: too_slow() });
+        }
+    }
+
     /// Never waits for a side that is stuck, unless the sound can wait.
     fn give(&mut self, mut samples: Vec<f32>, shared: &Shared) {
         while let Some(to) = &self.to {
@@ -177,7 +201,7 @@ impl Sink {
                 }
                 Err(TrySendError::Full(_)) if !self.patient => {
                     self.to = None;
-                    shared.out.send(Event::Lost { speaker: self.speaker, why: Why::Failed("the transcriber doesn't keep up".into()) });
+                    let _ = self.behind.set(Instant::now());
                     return;
                 }
                 Err(TrySendError::Full(_)) if shared.ending.get().is_some() => return,
@@ -188,6 +212,10 @@ impl Sink {
             }
         }
     }
+}
+
+fn too_slow() -> Why {
+    Why::Failed("the transcriber doesn't keep up".into())
 }
 
 /// Plays both sides from `t0` on, each piece when it would have been heard; as
@@ -209,14 +237,16 @@ fn play(shared: &Shared, mut sinks: (Sink, Sink), theirs: &[f32], mine: &[f32], 
             p
         };
         let (theirs, mut mine) = (piece(theirs), piece(mine));
-        if gate.pass(&theirs, &mut mine) {
-            lock(&shared.theirs).leaks(to as f64 / RATE);
+        if let Some(leaks) = gate.pass(&theirs, &mut mine) {
+            lock(&shared.theirs).leaks(leaks.then_some(to as f64 / RATE));
         }
         sinks.0.give(theirs, shared);
         sinks.1.give(mine, shared);
+        [&sinks.0, &sinks.1].iter().for_each(|s| s.check(shared));
     }
     // A side ends when its sound does.
     while shared.ending.get().is_none() {
+        [&sinks.0, &sinks.1].iter().for_each(|s| s.check(shared));
         sleep(TICK);
     }
 }

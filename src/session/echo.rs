@@ -2,7 +2,7 @@
 //!
 //! The comparison is from OpenIV (MIT OR Apache-2.0), which derives from rec-rs.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use super::Words;
 use crate::Lang;
@@ -11,10 +11,10 @@ use crate::Lang;
 const FADED: f64 = 1.0;
 /// More of their sentences than anyone of the person's lasts.
 const KEPT: usize = 200;
-/// Up to so many characters anyone may say by chance while they do.
+/// Up to so many words or Chinese characters anyone may say by chance while
+/// they do.
 const SHORT: usize = 6;
-/// Seconds after an echo in which there may be another: someone may have put
-/// on headphones since.
+/// Seconds after an echo in which there may be another.
 const LEAKS: f64 = 120.0;
 
 /// What the computer's side said lately.
@@ -49,13 +49,14 @@ impl Theirs {
         self.heard_to
     }
 
-    pub fn leaks(&mut self, at: f64) {
-        self.leaked_at = self.leaked_at.max(at);
+    /// Whether the microphone has just been found to hear the loudspeakers.
+    pub fn leaks(&mut self, at: Option<f64>) {
+        self.leaked_at = at.unwrap_or(f64::NEG_INFINITY);
     }
 
     pub fn said(&mut self, words: &Words) {
         if !words.settled {
-            self.partial = Some(words.clone());
+            self.partial = (!words.text.is_empty()).then(|| words.clone());
             return;
         }
         self.partial = None;
@@ -84,12 +85,13 @@ impl Theirs {
         if !near.is_empty() && near.iter().map(|t| shared(t)).sum::<f64>() >= 0.5 * (end - start) {
             let theirs = pieces(&near.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join("\n"));
             let words = pieces(&mine.text);
-            if words.iter().map(|w| w.chars().count()).sum::<usize>() > SHORT {
-                if same(&words, &theirs) {
-                    self.leaks(end);
-                    return Some(true);
-                }
-            } else if start - self.leaked_at < LEAKS && !words.is_empty() && (same(&words, &theirs) || theirs.windows(words.len()).any(|w| w == words)) {
+            let wrong = differences(&words, &theirs);
+            let leaks = start - self.leaked_at < LEAKS;
+            if words.len() > SHORT && wrong <= words.len() / 10 {
+                self.leaked_at = self.leaked_at.max(end);
+                return Some(true);
+            }
+            if leaks && !words.is_empty() && wrong <= if words.len() > SHORT { words.len() / 5 } else { 0 } {
                 return Some(true);
             }
         }
@@ -100,22 +102,39 @@ impl Theirs {
     }
 }
 
-/// Whether `words` are `others` heard once more.
-fn same(words: &[String], others: &[String]) -> bool {
-    let have: HashSet<String> = bits(others).into_iter().collect();
-    let want = bits(words);
-    want.len() >= 2 && want.iter().filter(|w| have.contains(*w)).count() as f32 >= 0.6 * want.len() as f32
+/// How many of `words` were misheard, or left out in between, if they are a
+/// part of `others`, in order. `OTHER` if they say something else.
+fn differences(words: &[String], others: &[String]) -> usize {
+    let not = |w: &String| NOT.contains(&w.as_str());
+    // These make it another sentence.
+    let weight = |w: &String| if not(w) || WHO.contains(&w.as_str()) { OTHER } else { 1 };
+    // For the words so far: up to each place in `others`. They may start
+    // anywhere, but not just after a "not".
+    let mut row: Vec<usize> = (0..=others.len()).map(|i| if i > 0 && not(&others[i - 1]) { OTHER } else { 0 }).collect();
+    for word in words {
+        let mut next = vec![row[0] + OTHER];
+        for (i, other) in others.iter().enumerate() {
+            let heard = row[i] + if word == other { 0 } else { weight(word).max(weight(other)) };
+            // A word more is of the person's own, unless it means nothing.
+            let more = row[i + 1] + if FILLS.contains(&word.as_str()) { 1 } else { OTHER };
+            next.push(heard.min(more).min(next[i] + weight(other)));
+        }
+        row = next;
+    }
+    row.into_iter().min().unwrap_or(OTHER).min(OTHER)
 }
+
+const OTHER: usize = 1000;
+const FILLS: &[&str] = &["嗯", "呃", "啊", "喔", "哦", "欸", "um", "uh", "er", "ah", "oh"];
+const NOT: &[&str] = &[
+    "不", "沒", "没", "別", "无", "無", "非", "未", "not", "no", "never", "cannot", "cant", "dont", "doesnt", "didnt", "wont", "wouldnt", "shouldnt",
+    "couldnt", "isnt", "arent", "wasnt", "werent", "havent", "hasnt", "hadnt", "without",
+];
+/// Who it is about, and what makes it a question.
+const WHO: &[&str] = &["我", "你", "嗎", "i", "you"];
 
 fn latin(c: char) -> bool {
     c.is_ascii_alphanumeric()
-}
-
-/// Latin words, numbers and pairs of Chinese characters.
-fn bits(pieces: &[String]) -> Vec<String> {
-    let word = |p: &String| p.chars().all(latin);
-    let pairs = pieces.windows(2).filter(|w| !w.iter().any(word)).map(|w| w.concat());
-    pieces.iter().filter(|p| word(p)).cloned().chain(pairs).collect()
 }
 
 /// Latin words, numbers and single other characters.
@@ -123,6 +142,10 @@ fn pieces(s: &str) -> Vec<String> {
     let mut pieces: Vec<String> = vec![];
     let mut open = false;
     for c in s.chars() {
+        if open && matches!(c, '\'' | '’') {
+            // "don't"
+            continue;
+        }
         let c = match c {
             // Full-width forms.
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
@@ -133,6 +156,7 @@ fn pieces(s: &str) -> Vec<String> {
             '裏' => '裡',
             '麵' => '面',
             '后' => '後',
+            '妳' => '你',
             c => c,
         }
         .to_ascii_lowercase();
@@ -159,13 +183,13 @@ mod tests {
     fn an_echo_is_told_from_an_answer() {
         let mut t = Theirs::new(Lang::EnUs);
         t.sound(&[0.1], 30.0);
-        t.said(&words("Have you used Kubernetes before", 20.0, 22.0));
+        t.said(&words("Well have you ever used Kubernetes before", 20.0, 22.0));
         t.said(&words("So you have used Kubernetes before", 26.0, 28.0));
         let mut echo = |text, start, end| t.echo(&words(text, start, end), Lang::EnUs);
         assert_eq!(echo("Yes I have used Kubernetes before", 22.4, 25.0), Some(false));
         assert_eq!(echo("Yes I did", 26.5, 27.5), Some(false));
         assert_eq!(echo("so you", 26.2, 26.6), Some(false), "no loudspeakers so far");
-        assert_eq!(echo("have you use Kubernetes before?", 20.2, 22.2), Some(true));
+        assert_eq!(echo("well, have you ever used kubernetes before?", 20.2, 22.2), Some(true));
         assert_eq!(echo("so you", 26.2, 26.6), Some(true));
         assert_eq!(echo("Kubernetes", 28.5, 29.0), None, "they may have said it, but not settled yet");
         assert_eq!(t.echo(&words("別的語言", 26.5, 27.5), Lang::ZhTw), None);
@@ -177,12 +201,61 @@ mod tests {
             let mut t = Theirs::new(Lang::ZhTw);
             t.said(&words(theirs, 1.0, 5.0));
             assert_eq!(t.echo(&words(mine, 2.0, 2.5), Lang::ZhTw), Some(false), "{mine}");
-            t.leaks(1.0);
+            t.leaks(Some(1.0));
             assert_eq!(t.echo(&words(mine, 2.0, 2.5), Lang::ZhTw), Some(true), "{mine}");
             assert_eq!(t.echo(&words(other, 2.0, 2.5), Lang::ZhTw), Some(false), "{other}");
             t.said(&words(theirs, 200.0, 205.0));
             assert_eq!(t.echo(&words(mine, 201.0, 202.0), Lang::ZhTw), Some(false), "long ago");
         }
+    }
+
+    #[test]
+    fn what_turns_the_meaning_round_is_no_echo() {
+        for (theirs, mine) in [
+            ("I do agree", "I do not agree"),
+            ("We can do it", "We cannot do it"),
+            ("You are ready", "Are you ready"),
+            ("so I do agree with all of what you said", "so I do not agree with all of what you said"),
+            ("so I don't agree with all of what you said", "I agree with all of what you said"),
+            ("you are ready to start with the new project today", "are you ready to start with the new project today"),
+            ("這個專案你不應該用這個方法來做", "應該用這個方法來做"),
+            ("我們明天可以開始做這個新的專案", "我們明天都可以開始做這個新的專案"),
+            ("你負責過這個模型的部署", "我負責過這個模型的部署"),
+            ("這個模型可以直接上線使用", "這個模型可以直接上線使用嗎"),
+        ] {
+            for leaks in [None, Some(1.0)] {
+                let mut t = Theirs::new(Lang::ZhTw);
+                t.leaks(leaks);
+                t.said(&words(theirs, 1.0, 5.0));
+                assert_eq!(t.echo(&words(mine, 1.2, 4.8), Lang::ZhTw), Some(false), "{mine}, {leaks:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_misheard_echo_needs_one_that_was_measured() {
+        let mut t = Theirs::new(Lang::ZhTw);
+        t.said(&words("請談談你怎麼處理模型的幻覺", 1.0, 5.0));
+        let mut echo = |leaks, text| {
+            t.leaks(leaks);
+            (t.echo(&words(text, 1.2, 4.8), Lang::ZhTw), t.leaked_at)
+        };
+        // As good as the same, which also tells that there is an echo.
+        assert_eq!(echo(None, "請談談你怎麼處理模型的換覺"), (Some(true), 4.8));
+        assert_eq!(echo(None, "請彈彈你怎麼處理模型的換覺").0, Some(false));
+        // That doesn't count as one more.
+        assert_eq!(echo(Some(2.0), "請談彈你怎麼處理模型的換覺"), (Some(true), 2.0));
+        assert_eq!(echo(None, "怎麼處理"), (Some(false), f64::NEG_INFINITY));
+    }
+
+    #[test]
+    fn a_long_word_alone() {
+        let mut t = Theirs::new(Lang::EnUs);
+        t.said(&words("Kubernetes", 1.0, 2.0));
+        assert_eq!(t.echo(&words("Kubernetes", 1.1, 2.0), Lang::EnUs), Some(false));
+        t.leaks(Some(1.0));
+        assert_eq!(t.echo(&words("Kubernetes", 1.1, 2.0), Lang::EnUs), Some(true));
+        assert_eq!(t.echo(&words("Kubernete", 1.1, 2.0), Lang::EnUs), Some(false));
     }
 
     #[test]
