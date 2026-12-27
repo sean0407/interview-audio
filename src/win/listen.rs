@@ -53,6 +53,11 @@ const HEARD: f32 = 0.0001;
 /// So many seconds after a sound the call may go on.
 const PAUSE: f64 = 1.0;
 
+/// Of two loudspeakers one may be gone while the other is heard. It is tried
+/// again after `LOOK`, then less and less often, up to this: the other isn't
+/// read meanwhile.
+const SELDOM: Duration = Duration::from_secs(10);
+
 /// After sleep, or when a headset connects, it takes a while until Windows has
 /// the devices again.
 const PATIENCE: Patience = Patience { back: Duration::from_secs(10), calm: Duration::ZERO, pause: LOOK, again: AGAIN };
@@ -169,10 +174,12 @@ pub(super) trait Computer: Send + Sync + 'static {
     fn open(&self, kind: Kind, id: &str) -> Result<Self::Listening, Fault>;
 }
 
-/// AppCapabilityAccessStatus
+/// AppCapabilityAccessStatus. 1 is `NotDeclaredByApp`. Microsoft doesn't say
+/// whether an app without a package, which can't declare anything, gets that:
+/// it tells nothing, and opening the microphone does.
 fn may(status: i32) -> Access {
     match status {
-        4 => Access::Granted,
+        1 | 4 => Access::Granted,
         3 => Access::NotAsked,
         _ => Access::Denied,
     }
@@ -216,9 +223,14 @@ impl Awake {
         clock - seen.slept
     }
 
+    /// How long it slept, all in all.
+    fn slept(&self) -> f64 {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).slept
+    }
+
     /// For a time that the clock said a moment ago.
     fn of(&self, clock: f64) -> f64 {
-        clock - self.0.lock().unwrap_or_else(|e| e.into_inner()).slept
+        clock - self.slept()
     }
 }
 
@@ -252,17 +264,30 @@ enum What {
 }
 
 impl What {
-    /// What it is at the moment, the one for calls first.
-    fn ids(&self, computer: &impl Computer) -> Result<Vec<String>, Fault> {
+    fn kind(&self) -> Kind {
         match self {
-            What::Microphone(Some(id)) => Ok(vec![id.clone()]),
-            What::Microphone(None) => Ok(vec![computer.usual(Usual::Microphone)?]),
-            What::Playing => {
-                let mut ids = vec![computer.usual(Usual::Calls)?, computer.usual(Usual::Sound)?];
-                ids.dedup();
-                Ok(ids)
+            What::Playing => Kind::Playing,
+            What::Microphone(_) => Kind::Microphone,
+        }
+    }
+
+    /// What it is at the moment, the one for calls first, and what is wrong
+    /// with those that can't be told.
+    fn ids(&self, computer: &impl Computer) -> (Vec<String>, Vec<Fault>) {
+        let all = match self {
+            What::Microphone(Some(id)) => vec![Ok(id.clone())],
+            What::Microphone(None) => vec![computer.usual(Usual::Microphone)],
+            What::Playing => vec![computer.usual(Usual::Calls), computer.usual(Usual::Sound)],
+        };
+        let (mut ids, mut faults) = (vec![], vec![]);
+        for one in all {
+            match one {
+                Ok(id) => ids.push(id),
+                Err(fault) => faults.push(fault),
             }
         }
+        ids.dedup();
+        (ids, faults)
     }
 }
 
@@ -273,11 +298,43 @@ struct Ear<L> {
     times: Times,
 }
 
+impl<L: Listening> Ear<L> {
+    fn open<C: Computer<Listening = L>>(computer: &C, kind: Kind, id: &str) -> Result<Ear<L>, Why> {
+        let listening = computer.open(kind, id).map_err(why)?;
+        let wave = listening.wave();
+        Ok(Ear { layout: layout(wave)?, rate: wave.rate.into(), listening, times: Times::default() })
+    }
+}
+
+/// One of the devices of a side.
+struct Place<L> {
+    id: String,
+    /// None: it can't be had at the moment.
+    ear: Option<Ear<L>>,
+    /// When that was opened.
+    opened: Instant,
+    /// Not to be tried again before, and how long to wait the next time.
+    next: Instant,
+    pause: Duration,
+}
+
+impl<L> Place<L> {
+    fn new(id: String, ear: Option<Ear<L>>, t: Instant) -> Place<L> {
+        Place { id, ear, opened: t, next: t + LOOK, pause: LOOK * 2 }
+    }
+
+    /// The next time is later.
+    fn wait(&mut self, t: Instant) {
+        self.next = t + self.pause;
+        self.pause = (self.pause * 2).min(SELDOM);
+    }
+}
+
 /// What listens for a side at the moment.
 struct Ears<L> {
-    ids: Vec<String>,
-    /// One for each.
-    ears: Vec<Ear<L>>,
+    /// At least one can be heard, or there is a `fault`.
+    places: Vec<Place<L>>,
+    /// What was wrong with the last one that could be heard.
     fault: Option<Fault>,
     /// Since when there is no permission.
     denied: Cell<Option<Instant>>,
@@ -290,32 +347,48 @@ struct Ears<L> {
 
 impl<L: Listening> Ears<L> {
     fn begin<C: Computer<Listening = L>>(computer: &C, what: &What, t: Instant) -> Result<Ears<L>, Why> {
-        let kind = match what {
-            What::Playing => Kind::Playing,
-            // Opening it could make Windows ask the person.
-            What::Microphone(_) if computer.may() != Access::Granted => return Err(Why::NoPermission),
-            What::Microphone(_) => Kind::Microphone,
-        };
-        let ids = what.ids(computer).map_err(why)?;
-        let open = |id: &String| {
-            let listening = computer.open(kind, id).map_err(why)?;
-            let wave = listening.wave();
-            Ok(Ear { layout: layout(wave)?, rate: wave.rate.into(), listening, times: Times::default() })
-        };
-        let ears = ids.iter().map(open).collect::<Result<Vec<_>, Why>>()?;
-        Ok(Ears { ids, ears, fault: None, denied: Cell::default(), came: (t, false), call: f64::NEG_INFINITY })
+        let kind = what.kind();
+        // Opening it could make Windows ask the person.
+        if kind == Kind::Microphone && computer.may() != Access::Granted {
+            return Err(Why::NoPermission);
+        }
+        let (ids, faults) = what.ids(computer);
+        let mut wrong: Vec<Why> = faults.into_iter().map(why).collect();
+        let mut places = vec![];
+        for id in ids {
+            let ear = Ear::open(computer, kind, &id).map_err(|why| wrong.push(why)).ok();
+            places.push(Place::new(id, ear, t));
+        }
+        // One is enough; the other is tried again.
+        if places.iter().all(|p| p.ear.is_none()) {
+            return Err(wrong.into_iter().next().unwrap_or(Why::NoDevice));
+        }
+        Ok(Ears { places, fault: None, denied: Cell::default(), came: (t, false), call: f64::NEG_INFINITY })
     }
 
     /// All that has come, for `to`.
     fn read(&mut self, t: Instant, now: impl Fn() -> f64, awake: &Awake, mut to: impl FnMut(Packet)) {
-        let two = self.ears.len() > 1;
-        for (i, ear) in self.ears.iter_mut().enumerate() {
-            while self.fault.is_none() {
+        let mut heard = self.places.iter().filter(|p| p.ear.is_some()).count();
+        let two = heard > 1;
+        for (i, place) in self.places.iter_mut().enumerate() {
+            while let Some(ear) = &mut place.ear {
                 let piece = match ear.listening.read() {
                     Ok(Some(piece)) if piece.frames > 0 => piece,
                     Ok(_) => break,
                     Err(fault) => {
-                        self.fault = Some(fault);
+                        place.ear = None;
+                        if t.saturating_duration_since(place.opened) >= SELDOM {
+                            place.pause = LOOK;
+                        }
+                        place.wait(t);
+                        if i == 0 {
+                            // Nobody has to wait for the end of that call.
+                            self.call = f64::NEG_INFINITY;
+                        }
+                        heard -= 1;
+                        if heard == 0 {
+                            self.fault = Some(fault);
+                        }
                         break;
                     }
                 };
@@ -342,6 +415,19 @@ impl<L: Listening> Ears<L> {
         }
     }
 
+    /// Tries again what can't be heard, while another is.
+    fn mend<C: Computer<Listening = L>>(&mut self, computer: &C, kind: Kind, t: Instant) {
+        if self.fault.is_some() {
+            return;
+        }
+        for place in self.places.iter_mut().filter(|p| p.ear.is_none() && t >= p.next) {
+            match Ear::open(computer, kind, &place.id) {
+                Ok(ear) => (place.ear, place.opened) = (Some(ear), t),
+                Err(_) => place.wait(t),
+            }
+        }
+    }
+
     fn how<C: Computer<Listening = L>>(&self, computer: &C, what: &What, t: Instant) -> How {
         let microphone = matches!(what, What::Microphone(_));
         // Without it Windows may hand over silence instead of an error.
@@ -351,10 +437,9 @@ impl<L: Listening> Ears<L> {
         if sure || self.fault == Some(Fault::Denied) {
             return How::ForGood(Why::NoPermission);
         }
-        let others = match what.ids(computer) {
-            Ok(ids) => ids != self.ids,
-            Err(fault) => fault == Fault::Gone,
-        };
+        let (ids, faults) = what.ids(computer);
+        // If Windows can't tell now, that means nothing.
+        let others = faults.iter().all(|f| *f == Fault::Gone) && !ids.iter().eq(self.places.iter().map(|p| &p.id));
         match self.came {
             _ if self.fault.is_some() || others => How::Broke,
             // While nothing is played nothing comes.
@@ -403,19 +488,35 @@ struct Side<C: Computer> {
     out: RefCell<Outbox>,
     kept: Kept<Ears<C::Listening>>,
     checked: Instant,
+    /// When it began, also on `awake`; how late it is, without the time the
+    /// computer slept; and how long that was.
+    zero: (Instant, f64),
+    t: Instant,
+    slept: f64,
 }
 
 impl<C: Computer> Side<C> {
-    fn begin(computer: Arc<C>, awake: Arc<Awake>, side: usize, what: What, to: SyncSender<Caught>, t: Instant) -> Result<Side<C>, Why> {
+    fn begin(computer: Arc<C>, awake: Arc<Awake>, side: usize, what: What, to: SyncSender<Caught>) -> Result<Side<C>, Why> {
+        let t = Instant::now();
+        let zero = (t, awake.now(computer.clock()));
+        let slept = awake.slept();
         let ears = Ears::begin(&*computer, &what, t)?;
         let out = RefCell::new(Outbox { to, waiting: VecDeque::new() });
-        Ok(Side { computer, awake, side, what, out, kept: Kept::new(side, PATIENCE, ears), checked: t })
+        Ok(Side { computer, awake, side, what, out, kept: Kept::new(side, PATIENCE, ears), checked: t, zero, t, slept })
     }
 
     /// Hands on what has come, and looks after the devices. Why the side is
     /// lost, if it is; then it is over.
-    fn step(&mut self, t: Instant) -> Option<Why> {
+    fn step(&mut self) -> Option<Why> {
         let (computer, awake, what, out) = (&*self.computer, &*self.awake, &self.what, &self.out);
+        // `Instant` goes on during sleep: nothing would have time to come back.
+        let passed = awake.now(computer.clock()) - self.zero.1;
+        self.t = self.t.max(self.zero.0 + Duration::from_secs_f64(passed.max(0.0)));
+        let (t, slept) = (self.t, awake.slept());
+        if slept != self.slept {
+            self.slept = slept;
+            self.kept.slept(t);
+        }
         out.borrow_mut().flush();
         if let Some(ears) = &mut self.kept.now {
             ears.read(t, || awake.now(computer.clock()), awake, |packet| out.borrow_mut().put(Caught::Sound(self.side, packet)));
@@ -427,7 +528,11 @@ impl<C: Computer> Side<C> {
             return None;
         }
         self.checked = t;
-        self.kept.look(t, |ears| ears.how(computer, what, t), &|caught| out.borrow_mut().put(caught), || Ears::begin(computer, what, t))
+        let lost = self.kept.look(t, |ears| ears.how(computer, what, t), &|caught| out.borrow_mut().put(caught), || Ears::begin(computer, what, t));
+        if let Some(ears) = &mut self.kept.now {
+            ears.mend(computer, what.kind(), t);
+        }
+        lost
     }
 
     /// Lets the devices go, then says why, once there is room for it.
@@ -437,6 +542,26 @@ impl<C: Computer> Side<C> {
         out.waiting.push_back(Caught::Lost(self.side, why));
         while !out.flush() && !ending() {
             sleep(TICK);
+        }
+    }
+}
+
+/// Tells that the side is lost if its thread ends without having said so, also
+/// by a panic.
+struct Watch<'a> {
+    side: usize,
+    to: SyncSender<Caught>,
+    ending: &'a dyn Fn() -> bool,
+    on: bool,
+}
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        while self.on && !(self.ending)() {
+            match self.to.try_send(Caught::Lost(self.side, failed("listening ended by a mistake in the program"))) {
+                Err(TrySendError::Full(_)) => sleep(TICK),
+                _ => return,
+            }
         }
     }
 }
@@ -503,19 +628,24 @@ fn listen_for<C: Computer>(computer: Arc<C>, awake: Arc<Awake>, wanted: Wanted, 
 
 /// Listens until `ending`. First it tells, once, whether it can.
 fn keep<C: Computer>(computer: Arc<C>, awake: Arc<Awake>, side: usize, what: What, to: SyncSender<Caught>, ending: &dyn Fn() -> bool, first: Sender<Result<(), Why>>) {
-    let mut side = match Side::begin(computer, awake, side, what, to, Instant::now()) {
+    // Before `side`, so that the devices are let go first.
+    let mut watch = Watch { side, to: to.clone(), ending, on: false };
+    let mut side = match Side::begin(computer, awake, side, what, to) {
         Ok(side) => side,
         Err(why) => {
             let _ = first.send(Err(why));
             return;
         }
     };
+    // Until here `first` tells, by being dropped.
+    watch.on = true;
     let _ = first.send(Ok(()));
     while !ending() {
-        if let Some(why) = side.step(Instant::now()) {
+        if let Some(why) = side.step() {
             side.lose(why, ending);
-            return;
+            break;
         }
         sleep(TICK);
     }
+    watch.on = false;
 }

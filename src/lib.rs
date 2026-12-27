@@ -120,8 +120,14 @@ pub fn access(device: Device) -> Access {
 }
 
 /// Makes the system ask the person, if it hasn't been decided yet: only after
-/// they pressed a button for it, and not on the thread of the windows, as it
-/// waits for the answer, 60 seconds at most. For the Mac's sound macOS doesn't
+/// they pressed a button for it.
+///
+/// On Windows call it on the thread of the windows (Microsoft's rule for
+/// `RequestAccessAsync`). It never waits there, but returns at once, mostly
+/// `NotAsked`: look with [`access`] later, once or twice a second.
+///
+/// On a Mac don't call it on that thread, as it waits for the answer, 60
+/// seconds at most. For the Mac's sound macOS doesn't
 /// tell the answer, so this returns at once: look with [`access`] later; it may
 /// count only once the app is started again. For the microphone a Mac app needs
 /// `NSMicrophoneUsageDescription` in its Info.plist, or macOS ends it.

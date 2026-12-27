@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::Security::Authorization::AppCapabilityAccess::AppCapability;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -13,9 +13,6 @@ use windows::core::h;
 use super::listen::{self, Fault, Usual};
 use super::wasapi::{com, devices, said, text, usual};
 use crate::{Access, Device, Microphone};
-
-/// How long the person may take to answer.
-const ANSWER: Duration = Duration::from_secs(60);
 
 /// AppCapabilityAccessStatus::Allowed
 const ALLOWED: i32 = 4;
@@ -43,17 +40,17 @@ pub(crate) fn access(device: Device) -> Access {
     }
 }
 
+/// Microsoft wants `RequestAccessAsync` on the thread of the windows, which must
+/// never wait: so this only makes Windows ask, and `access` tells the answer.
 pub(crate) fn ask(device: Device) -> Access {
-    if device == Device::Microphone && access(device) == Access::NotAsked {
+    let now = access(device);
+    if device == Device::Microphone && now == Access::NotAsked {
         if let Ok(asking) = capability().and_then(|c| c.RequestAccessAsync()) {
-            let t = Instant::now();
-            // 0: it still asks.
-            while asking.Status().is_ok_and(|s| s.0 == 0) && t.elapsed() < ANSWER {
-                sleep(Duration::from_millis(50));
-            }
+            // Whether Windows goes on asking without it isn't written anywhere.
+            std::mem::forget(asking);
         }
     }
-    access(device)
+    now
 }
 
 pub(crate) fn microphones() -> Vec<Microphone> {

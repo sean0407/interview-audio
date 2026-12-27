@@ -19,11 +19,21 @@ struct Made(Mutex<State>);
 
 struct State {
     now: f64,
+    /// Time goes on by itself since then: for the tests of the threads.
+    runs: Option<Instant>,
     may: Access,
     usual: HashMap<Usual, &'static str>,
     devices: HashMap<&'static str, Device>,
     /// Opening one of these takes until it isn't here any more.
     stuck: Vec<&'static str>,
+    /// Reading it is a mistake in the program.
+    panics: Option<&'static str>,
+}
+
+impl State {
+    fn clock(&self) -> f64 {
+        self.now + self.runs.map_or(0.0, |t| t.elapsed().as_secs_f64())
+    }
 }
 
 struct Device {
@@ -47,7 +57,7 @@ fn made() -> Arc<Made> {
     let device = |wave| Device { wave, refuses: None, has: VecDeque::new(), broke: None, opened: 0, open: 0 };
     let devices = HashMap::from([(MUSIC, device(floats(48000, 2))), (CALLS, device(floats(16000, 1))), (MIC, device(floats(48000, 1))), (OTHER, device(floats(44100, 1)))]);
     let usual = HashMap::from([(Usual::Microphone, MIC), (Usual::Calls, MUSIC), (Usual::Sound, MUSIC)]);
-    Arc::new(Made(Mutex::new(State { now: UP, may: Access::Granted, usual, devices, stuck: vec![] })))
+    Arc::new(Made(Mutex::new(State { now: UP, runs: None, may: Access::Granted, usual, devices, stuck: vec![], panics: None })))
 }
 
 impl Made {
@@ -69,7 +79,7 @@ impl Made {
 
     /// It hands over the 10 ms before now, all at this level.
     fn hears(&self, id: &str, level: f32) {
-        let now = self.set(|s| s.now);
+        let now = self.set(|s| s.clock());
         self.device(id, |d| {
             let frames = d.wave.rate as usize / 100;
             let bytes = level.to_le_bytes().repeat(frames * d.wave.channels as usize);
@@ -89,7 +99,7 @@ impl Computer for Shared {
     type Listening = Open;
 
     fn clock(&self) -> f64 {
-        self.0.set(|s| s.now)
+        self.0.set(|s| s.clock())
     }
 
     fn may(&self) -> Access {
@@ -127,6 +137,7 @@ impl Listening for Open {
     }
 
     fn read(&mut self) -> Result<Option<Piece>, Fault> {
+        assert_ne!(self.0.set(|s| s.panics), Some(&*self.1), "as the test wants it");
         self.0.device(&self.1, |d| match (d.has.pop_front(), &d.broke) {
             (None, Some(fault)) => Err(fault.clone()),
             (piece, _) => Ok(piece),
@@ -145,8 +156,7 @@ struct Run {
     made: Arc<Made>,
     side: Side<Shared>,
     from: Receiver<Caught>,
-    began: Instant,
-    /// Seconds since then.
+    /// Seconds since it began.
     t: f64,
 }
 
@@ -155,9 +165,9 @@ fn run(made: &Arc<Made>, what: What) -> Result<Run, Why> {
 }
 
 fn run_with(made: &Arc<Made>, what: What, room: usize) -> Result<Run, Why> {
-    let ((to, from), began) = (sync_channel(room), Instant::now());
-    let side = Side::begin(Arc::new(Shared(made.clone())), Arc::default(), 7, what, to, began)?;
-    Ok(Run { made: made.clone(), side, from, began, t: 0.0 })
+    let (to, from) = sync_channel(room);
+    let side = Side::begin(Arc::new(Shared(made.clone())), Arc::default(), 7, what, to)?;
+    Ok(Run { made: made.clone(), side, from, t: 0.0 })
 }
 
 impl Run {
@@ -168,7 +178,7 @@ impl Run {
             self.t += 0.01;
             self.made.set(|s| s.now += 0.01);
             each(&self.made, self.t);
-            if let Some(why) = self.side.step(self.began + Duration::from_secs_f64(self.t)) {
+            if let Some(why) = self.side.step() {
                 return Some((self.t, why));
             }
         }
@@ -263,9 +273,9 @@ fn silence_is_silence() {
 #[test]
 fn both_sides_are_on_one_timeline() {
     let made = made();
-    let ((to, from), t) = (sync_channel(1000), Instant::now());
+    let (to, from) = sync_channel(1000);
     let awake: Arc<Awake> = Arc::default();
-    let mut sides = [(0, What::Playing), (1, What::Microphone(Some(OTHER.into())))].map(|(side, what)| Side::begin(Arc::new(Shared(made.clone())), awake.clone(), side, what, to.clone(), t).unwrap());
+    let mut sides = [(0, What::Playing), (1, What::Microphone(Some(OTHER.into())))].map(|(side, what)| Side::begin(Arc::new(Shared(made.clone())), awake.clone(), side, what, to.clone()).unwrap());
     let mut line = Timeline::new(UP, 2);
     let mut out = [vec![], vec![]];
     for i in 1..=200 {
@@ -275,7 +285,7 @@ fn both_sides_are_on_one_timeline() {
         made.hears(MUSIC, level);
         made.hears(OTHER, level);
         if i % 7 == 0 || i == 200 {
-            sides.iter_mut().for_each(|s| assert_eq!(s.step(t + Duration::from_millis(10 * i)), None));
+            sides.iter_mut().for_each(|s| assert_eq!(s.step(), None));
         }
         for c in from.try_iter() {
             let Caught::Sound(side, packet) = c else { panic!("{c:?}") };
@@ -326,7 +336,6 @@ fn it_goes_on_after_sleep() {
     let mut r = run(&made, USUAL).unwrap();
     assert_eq!(r.on(1.0, talks), None);
     made.set(|s| s.now += 3600.0);
-    r.t += 3600.0;
     // The microphone needs three seconds.
     made.plug(MIC, false);
     assert_eq!(r.on(3.0, |_, _| {}), None);
@@ -336,6 +345,41 @@ fn it_goes_on_after_sleep() {
     let last = packets(&got).last().unwrap().at - UP;
     assert_eq!(renewed(&got), 1);
     assert!((1.9..6.1).contains(&last), "at {last}");
+}
+
+/// It sleeps, wakes, and needs a moment: that hour was no silence.
+#[test]
+fn a_microphone_isnt_quiet_because_the_computer_slept() {
+    let made = made();
+    let mut r = run(&made, USUAL).unwrap();
+    assert_eq!(r.on(1.0, talks), None);
+    made.set(|s| s.now += 3600.0);
+    assert_eq!(r.on(3.0, |_, _| {}), None);
+    assert_eq!(r.on(1.0, talks), None);
+    assert_eq!((renewed(&r.got()), made.device(MIC, |d| d.opened)), (0, 1));
+}
+
+/// It was gone already when the computer went to sleep.
+#[test]
+fn what_was_gone_before_sleep_has_all_its_time_after() {
+    for back in [true, false] {
+        let made = made();
+        let mut r = run(&made, USUAL).unwrap();
+        assert_eq!(r.on(1.0, talks), None);
+        made.plug(MIC, false);
+        assert_eq!(r.on(8.0, |_, _| {}), None);
+        made.set(|s| s.now += 3600.0);
+        assert_eq!(r.on(9.0, |_, _| {}), None, "it had no time to come back");
+        made.plug(MIC, back);
+        let lost = r.on(3.0, talks);
+        if back {
+            assert_eq!(lost, None);
+            assert!(packets(&r.got()).len() > 300);
+        } else {
+            let (at, why) = lost.expect("it is silent for ever");
+            assert!((18.9..20.0).contains(&at) && why == Why::NoDevice, "{at}: {why:?}");
+        }
+    }
 }
 
 // ---- the devices ----
@@ -414,6 +458,84 @@ fn a_call_is_heard_wherever_it_is_played() {
     r.on(2.0, |made, _| (made.hears(MUSIC, 0.1), made.hears(CALLS, 0.0)).0);
     let got = levels(&r.got());
     assert!((145..=155).contains(&got.iter().filter(|l| **l == 0.1).count()), "{got:?}");
+}
+
+/// Calls are played on one and all else on another.
+fn two() -> Arc<Made> {
+    let made = made();
+    made.set(|s| s.usual.insert(Usual::Calls, CALLS));
+    made
+}
+
+fn both(made: &Made, _: f64) {
+    made.hears(MUSIC, 0.1);
+    made.hears(CALLS, 0.2);
+}
+
+#[test]
+fn one_loudspeaker_that_cant_be_opened_leaves_the_other() {
+    for (id, other, level) in [(CALLS, MUSIC, 0.1), (MUSIC, CALLS, 0.2)] {
+        for fault in [Fault::InUse, Fault::Gone, Fault::Other("no".into())] {
+            let made = two();
+            made.device(id, |d| d.refuses = Some(fault));
+            let mut r = run(&made, What::Playing).expect("the other can be heard");
+            assert_eq!(r.on(30.0, |made, _| made.hears(other, level)), None);
+            let got = r.got();
+            assert_eq!((levels(&got), renewed(&got)), (vec![level; 3000], 0), "without {id}");
+            // It can be had again: the call is what is heard.
+            made.plug(id, true);
+            assert_eq!(r.on(11.0, |_, _| {}), None);
+            r.on(1.0, both);
+            assert_eq!((levels(&r.got()), made.open()), (vec![0.2; 100], 2), "with {id}");
+        }
+    }
+    // Windows knows of only one.
+    for which in [Usual::Calls, Usual::Sound] {
+        let made = made();
+        made.set(|s| s.usual.remove(&which));
+        assert_eq!(run(&made, What::Playing).expect("one is there").on(20.0, |_, _| {}), None, "{which:?}");
+    }
+    // With none there is nothing.
+    let made = two();
+    [MUSIC, CALLS].iter().for_each(|id| made.device(id, |d| d.refuses = Some(Fault::InUse)));
+    assert!(says(&run(&made, What::Playing).err().unwrap(), "another program"));
+}
+
+#[test]
+fn one_loudspeaker_that_breaks_leaves_the_other() {
+    for (id, other, level) in [(CALLS, MUSIC, 0.1), (MUSIC, CALLS, 0.2)] {
+        let made = two();
+        let mut r = run(&made, What::Playing).unwrap();
+        r.on(1.0, both);
+        assert_eq!(levels(&r.got()), vec![0.2; 100]);
+        made.plug(id, false);
+        assert_eq!(r.on(60.0, |made, _| made.hears(other, level)), None);
+        let got = r.got();
+        assert_eq!((levels(&got), renewed(&got)), (vec![level; 6000], 0), "without {id}");
+        // Tried now and then, not all the time.
+        made.plug(id, true);
+        assert_eq!(r.on(11.0, |_, _| {}), None);
+        assert_eq!((made.open(), made.device(id, |d| d.opened)), (2, 2));
+        // Both.
+        [MUSIC, CALLS].iter().for_each(|id| made.plug(id, false));
+        let (at, why) = r.on(60.0, |_, _| {}).expect("it is silent for ever");
+        assert!((82.0..83.5).contains(&at) && why == Why::NoDevice, "{at}: {why:?}");
+        assert_eq!(made.open(), 0);
+    }
+}
+
+/// It opens each time and breaks at once: that takes time from the other.
+#[test]
+fn a_loudspeaker_that_breaks_each_time_is_tried_less_often() {
+    let made = two();
+    let mut r = run(&made, What::Playing).unwrap();
+    let lost = r.on(60.0, |made, _| {
+        made.device(CALLS, |d| d.broke = Some(Fault::Gone));
+        made.hears(MUSIC, 0.1);
+    });
+    assert_eq!((lost, renewed(&r.got())), (None, 0));
+    let opened = made.device(CALLS, |d| d.opened);
+    assert!((5..=12).contains(&opened), "{opened} times");
 }
 
 #[test]
@@ -534,7 +656,8 @@ fn what_windows_says_is_understood() {
     ] {
         assert_eq!(why(fault(code, "so")), want, "{code:x}");
     }
-    let all = [Access::Denied, Access::Denied, Access::Denied, Access::NotAsked, Access::Granted, Access::Denied];
+    // 1 is `NotDeclaredByApp`: nothing is known.
+    let all = [Access::Denied, Access::Granted, Access::Denied, Access::NotAsked, Access::Granted, Access::Denied];
     assert_eq!([0, 1, 2, 3, 4, 5].map(may), all);
 }
 
@@ -588,6 +711,7 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
 }
 
 fn begin(made: &Arc<Made>, system: bool, mic: bool, wait: Duration) -> (Result<(Box<dyn Send>, Missing)>, Receiver<Caught>) {
+    made.set(|s| s.runs = Some(Instant::now()));
     let (to, from) = sync_channel(1000);
     let wanted = Wanted { system: system.then_some(0), mic: mic.then_some((1, None)) };
     (listen_for(Arc::new(Shared(made.clone())), Arc::default(), wanted, to, wait), from)
@@ -638,6 +762,25 @@ fn a_lost_side_is_told_and_let_go() {
     assert_eq!(made.open(), 1);
     made.hears(MUSIC, 0.5);
     assert!(matches!(from.recv_timeout(FOREVER), Ok(Caught::Sound(0, _))));
+}
+
+/// A mistake in the program ends one thread: that side isn't just silent.
+#[test]
+fn a_thread_that_ends_by_itself_is_told() {
+    let made = made();
+    let (listening, from) = begin(&made, true, true, FOREVER);
+    let capture = listening.unwrap();
+    made.set(|s| s.panics = Some(MIC));
+    match from.recv_timeout(FOREVER) {
+        Ok(Caught::Lost(1, why)) => assert!(says(&why, "mistake"), "{why:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(made.open(), 1, "the microphone is let go");
+    made.hears(MUSIC, 0.5);
+    assert!(matches!(from.recv_timeout(FOREVER), Ok(Caught::Sound(0, _))));
+    drop(capture);
+    // One that ends as it should says nothing.
+    assert!(!from.iter().any(|c| matches!(c, Caught::Lost(..))));
 }
 
 #[test]

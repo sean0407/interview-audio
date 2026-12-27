@@ -1,6 +1,7 @@
 //! Looks after what listens to a device: if it breaks it is begun anew, but not
 //! for ever. The same for every system; `t` is always given, so that a test
-//! needn't wait.
+//! needn't wait. It must not go on while the computer sleeps: a Mac's `Instant`
+//! doesn't, Windows' does.
 
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,13 @@ impl<T> Kept<T> {
     pub fn new(side: usize, patience: Patience, now: T) -> Kept<T> {
         let t = Instant::now();
         Kept { side, patience, now: Some(now), began: t, since: None, next: t, pause: LOOK, begun: vec![], quiet: false }
+    }
+
+    /// The computer slept until `t`. What was gone before gets all of its time
+    /// again: only now can it come back.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn slept(&mut self, t: Instant) {
+        (self.since, self.next, self.pause) = (None, t, LOOK);
     }
 
     /// Looks after it at `t`: if it is gone, another in its place. Why it is
