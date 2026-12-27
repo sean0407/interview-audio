@@ -301,9 +301,10 @@ struct Feed<'a> {
     shared: &'a Shared,
     sinks: Vec<Sink>,
     gate: Gate,
-    /// The microphone's last pieces: they wait until it is known what was
-    /// played up to `EARLY` pieces later.
-    held: VecDeque<Vec<f32>>,
+    /// The microphone's last pieces, until it is known what was played up to
+    /// `EARLY` pieces later. Only while there is an echo does the microphone's
+    /// side wait for that; else it has them already (true).
+    held: VecDeque<(Vec<f32>, bool)>,
     /// Samples so far.
     fed: usize,
 }
@@ -317,8 +318,14 @@ impl Feed<'_> {
     fn give(&mut self, mut frame: Vec<(Speaker, Vec<f32>)>) -> bool {
         self.fed += frame.first().map_or(0, |f| f.1.len());
         if let [(Speaker::Theirs, theirs), (Speaker::Mine, mine)] = &mut frame[..] {
-            self.held.push_back(std::mem::take(mine));
-            let theirs = std::mem::take(theirs);
+            let (theirs, mine) = (std::mem::take(theirs), std::mem::take(mine));
+            let waits = self.gate.leaks();
+            if !waits {
+                // Nothing is left out any more: what waited for that.
+                let waited: Vec<_> = self.held.iter_mut().filter_map(|(m, has)| (!std::mem::replace(has, true)).then(|| m.clone())).collect();
+                waited.into_iter().chain([mine.clone()]).for_each(|m| self.hand(Speaker::Mine, m));
+            }
+            self.held.push_back((mine, !waits));
             if self.held.len() > EARLY {
                 self.let_go(&theirs);
             } else {
@@ -340,11 +347,13 @@ impl Feed<'_> {
 
     /// The microphone's oldest piece, now that `theirs` is played.
     fn let_go(&mut self, theirs: &[f32]) {
-        let Some(mut mine) = self.held.pop_front() else { return };
+        let Some((mut mine, has)) = self.held.pop_front() else { return };
         if let Some(leaks) = self.gate.pass(theirs, &mut mine) {
             lock(&self.shared.theirs).leaks(leaks.then_some(self.fed as f64 / RATE));
         }
-        self.hand(Speaker::Mine, mine);
+        if !has {
+            self.hand(Speaker::Mine, mine);
+        }
     }
 
     /// Nothing that they play now matters to what is held.

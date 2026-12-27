@@ -77,6 +77,11 @@ impl Gate {
         self.hears(mine)
     }
 
+    /// Whether it may leave anything out at the moment.
+    pub fn leaks(&self) -> bool {
+        self.leaks > 0
+    }
+
     /// The first half of `pass`, while the microphone's sound isn't there yet.
     pub fn plays(&mut self, theirs: &[f32]) {
         self.lately.rotate_right(1);
