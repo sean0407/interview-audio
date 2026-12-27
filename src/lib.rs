@@ -6,6 +6,7 @@ mod session;
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 pub use anyhow::Result;
 
@@ -95,13 +96,16 @@ impl Session {
         self.inner.events()
     }
 
-    /// The new language takes over once it is ready; what was said in the last
-    /// 10 seconds is heard again in it. If it fails, the old one goes on.
+    /// The new language takes over once it has caught up; what was said in the
+    /// last 10 seconds is heard again in it, and until then the old one goes
+    /// on. If it fails, the old one goes on.
     pub fn set_lang(&self, lang: Lang) {
         self.inner.set_lang(lang)
     }
 
-    /// The events that are left, with `Stopped`.
+    /// The events that are left, with `Stopped`. Sound capture ends within 2
+    /// seconds; this returns within 5, with what `finish` gave within 4.
+    /// Dropping the session instead returns within 2.
     pub fn stop(self) -> Vec<Event> {
         self.inner.stop()
     }
@@ -109,11 +113,30 @@ impl Session {
 
 pub trait Engine: Send + Sync {
     fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>>;
+
+    /// How long after the call of `open` a model that has said neither `Ready`
+    /// nor `Failed` counts as failed. Each `Downloading` starts it again. The
+    /// same language asked for later is opened anew. Only a stand-in engine
+    /// says anything else than this.
+    fn load_timeout(&self) -> Duration {
+        Duration::from_secs(30)
+    }
+
+    /// How long a new language, once it is ready and hears the last seconds,
+    /// may go without any text before it takes over from then on, voiding
+    /// nothing. Only a stand-in engine says anything else than this.
+    fn catch_up_timeout(&self) -> Duration {
+        Duration::from_secs(15)
+    }
 }
 
 /// One side's transcriber. Its spans count from the first sample pushed to it.
+/// It may say `Ready` before it got any sound, and while it fetches a model it
+/// says `Downloading` at least every 10 seconds. Dropping it returns at once;
+/// slow cleaning up goes on in the background.
 pub trait Hearing: Send {
-    /// 48 kHz mono. An error, not a wait, when it can't keep up.
+    /// 48 kHz mono, up to 10 seconds of it at once. An error, not a wait, when
+    /// it can't keep up.
     fn push(&mut self, samples: &[f32]) -> Result<()>;
     /// Does not wait.
     fn poll(&mut self) -> Vec<Heard>;

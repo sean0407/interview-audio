@@ -80,6 +80,10 @@ pub struct Script {
     pub lines: Vec<Line>,
     /// How long `finish` takes.
     pub finish_takes: Duration,
+    /// Shorter than the real [`Engine::load_timeout`], to test it.
+    pub load_timeout: Option<Duration>,
+    /// Likewise for [`Engine::catch_up_timeout`].
+    pub catch_up_timeout: Option<Duration>,
 }
 
 /// What became of one `open` that succeeded.
@@ -161,6 +165,14 @@ fn arrive(state: &Arc<Mutex<State>>, maker: ThreadId) {
 }
 
 impl Engine for Fake {
+    fn load_timeout(&self) -> Duration {
+        self.script.load_timeout.unwrap_or(Duration::from_secs(30))
+    }
+
+    fn catch_up_timeout(&self) -> Duration {
+        self.script.catch_up_timeout.unwrap_or(Duration::from_secs(15))
+    }
+
     fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {
         arrive(&self.state, self.maker);
         let model = if lang == Lang::ZhTw { &self.script.zh } else { &self.script.en };
