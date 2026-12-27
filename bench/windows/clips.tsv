@@ -1,0 +1,25 @@
+# name	language	text	terms (a/b: either will do), made up for this
+plain1	zh-TW	你好，謝謝你今天過來，請先用三分鐘介紹一下你自己。	介紹,自己
+plain2	zh-TW	你在上一份工作裡，最有成就感的專案是哪一個？	成就感,專案
+plain3	zh-TW	如果同事不同意你的設計，你會怎麼溝通？	同事,設計,溝通
+plain4	zh-TW	我負責規劃行銷預算，也要追蹤每一季的營業額和毛利率。	行銷預算,營業額,毛利率
+plain5	zh-TW	客戶投訴的時候，我會先道歉，再確認訂單和出貨紀錄。	客戶投訴,訂單,出貨紀錄/出貨記錄
+plain6	zh-TW	我們用使用者訪談找出痛點，再決定產品的優先順序。	使用者訪談,痛點,優先順序
+plain7	zh-TW	這個職缺需要輪班，請問你對薪資和到職日有什麼想法？	職缺,輪班,薪資,到職日
+plain8	zh-TW	資料庫的索引設計不好，查詢就會變慢，記憶體也會不夠。	資料庫,索引,查詢,記憶體
+mixed1	zh-TW	我們的後端用 Python 跟 Django，資料庫是 PostgreSQL。	後端,Python,Django,資料庫,PostgreSQL/Postgres SQL/Postgre SQL
+mixed2	zh-TW	我把服務搬到 Kubernetes 上面，再用 Terraform 管理基礎設施。	Kubernetes,Terraform,基礎設施
+mixed3	zh-TW	前端主要是 React 和 TypeScript，我也會寫 unit test。	前端,React,TypeScript,unit test
+mixed4	zh-TW	你怎麼評估 retrieval 的品質，又怎麼減少 hallucination？	評估,retrieval,品質,hallucination
+mixed5	zh-TW	上線之後 latency 從兩秒降到三百毫秒，conversion rate 也提高了。	上線,latency,毫秒,conversion rate
+mixed6	zh-TW	我每天早上帶 stand up meeting，然後更新 Jira 上面的 ticket。	stand up/standup,meeting,Jira,ticket
+mixed7	zh-TW	我們先做 AB test，再看 retention 跟 click through rate。	AB test,retention,click through rate/clickthrough rate
+mixed8	zh-TW	這個 pull request 要先過 code review，才能 merge 到 main branch。	pull request,code review,merge,main branch
+mixed9	zh-TW	我用 Excel 做 dashboard，每週跟 stakeholder 報告 KPI。	Excel,dashboard,stakeholder,報告,KPI
+mixed10	zh-TW	那次 outage 是因為 Redis 的 cache 過期，我後來補了 monitoring。	outage,Redis,cache,過期,monitoring
+mixed11	zh-TW	我的 leadership style 比較偏 coaching，會定期跟團隊 one on one。	leadership style,coaching,團隊,one on one
+mixed12	zh-TW	機器學習的 pipeline 跑在 Docker 裡面，用 GitHub Actions 自動部署。	機器學習,pipeline,Docker,GitHub Actions,部署
+en1	en-US	Could you walk me through a project you are proud of, and your own part in it?	project,proud,part
+en2	en-US	We deploy with Kubernetes, and every pull request runs through continuous integration.	Kubernetes,pull request,continuous integration
+en3	en-US	How would you reduce the latency of a slow database query?	latency,database,query
+en4	en-US	I managed the marketing budget and reported the conversion rate to our stakeholders.	marketing budget,conversion rate,stakeholders
