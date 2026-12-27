@@ -1,7 +1,12 @@
 //! Sound capture, who is speaking, and speech to text on this computer. The
 //! agreed interfaces are in CONTRACT.md; sound stays in memory only.
 
+#[allow(dead_code)] // Until `Session` listens to devices.
+mod capture;
 mod fake;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+mod mac;
 mod session;
 
 use std::sync::Arc;
@@ -10,9 +15,11 @@ use std::time::Duration;
 
 pub use anyhow::Result;
 
-/// The engines that turn sound into text. `apple()` comes with W1.
+/// The engines that turn sound into text.
 pub mod engine {
     pub use crate::fake::{Ear, Fake, Line, Model, Script, What, fake, voice, voice_loud};
+    #[cfg(target_os = "macos")]
+    pub use crate::mac::{Apple, apple};
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
