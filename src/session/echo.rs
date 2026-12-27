@@ -4,8 +4,8 @@
 
 use std::collections::VecDeque;
 
-use super::Words;
-use crate::Lang;
+use super::{FRAME, RATE, Words};
+use crate::{Lang, Span};
 
 /// Seconds after which an echo is certainly over.
 const FADED: f64 = 1.0;
@@ -14,6 +14,12 @@ const KEPT: usize = 200;
 /// Up to so many words or Chinese characters anyone may say by chance while
 /// they do.
 const SHORT: usize = 6;
+/// Times are off by so much: a word that begins there may not be whole yet.
+const NEAR: f64 = 0.2;
+/// The last word of a sentence may sound so much longer than its end says.
+const TAIL: f64 = 0.5;
+/// Seconds of which it is known when there was sound.
+const LATELY: f64 = 60.0;
 /// Seconds after an echo in which there may be another.
 const LEAKS: f64 = 120.0;
 
@@ -22,9 +28,11 @@ pub(super) struct Theirs {
     pub lang: Lang,
     finals: VecDeque<Words>,
     partial: Option<Words>,
-    /// How far its sound got, and when it was last not silent.
+    /// How far its sound got, and from when to when it was not silent since
+    /// `known`.
     heard_to: f64,
-    loud_at: f64,
+    loud: VecDeque<(f64, f64)>,
+    known: f64,
     /// When the microphone was last found to hear the loudspeakers.
     leaked_at: f64,
     /// Nothing more comes from it.
@@ -34,14 +42,47 @@ pub(super) struct Theirs {
 impl Theirs {
     pub fn new(lang: Lang) -> Theirs {
         let never = f64::NEG_INFINITY;
-        Theirs { lang, finals: VecDeque::new(), partial: None, heard_to: 0.0, loud_at: never, leaked_at: never, over: false }
+        Theirs { lang, finals: VecDeque::new(), partial: None, heard_to: 0.0, loud: VecDeque::new(), known: never, leaked_at: never, over: false }
     }
 
     pub fn sound(&mut self, samples: &[f32], to: f64) {
         self.heard_to = to;
-        if samples.iter().any(|v| v.abs() > 0.001) {
-            self.loud_at = to;
+        let mut left = samples.len();
+        for piece in samples.chunks(FRAME) {
+            let from = to - left as f64 / RATE;
+            left -= piece.len();
+            if !piece.iter().any(|v| v.abs() > 0.001) {
+                continue;
+            }
+            let until = to - left as f64 / RATE;
+            match self.loud.back_mut() {
+                Some(last) if from - last.1 < NEAR / 2.0 => last.1 = until,
+                _ => self.loud.push_back((from, until)),
+            }
         }
+        while let Some(first) = self.loud.pop_front_if(|l| l.1 < to - LATELY) {
+            self.known = first.1;
+        }
+    }
+
+    /// Whether there was sound between these, as far as that is known.
+    fn sounds(&self, from: f64, to: f64) -> bool {
+        from < self.known || self.loud.iter().any(|l| l.1 > from && l.0 < to)
+    }
+
+    /// Whether all that it said until the end of `mine` is written down, with an
+    /// engine that never takes a word back: it wrote more after that, or was
+    /// silent since what it wrote.
+    pub fn told(&self, mine: &Words, lang: Lang) -> bool {
+        let Span { start, end } = mine.span;
+        // In another language they tell nothing.
+        let same = self.lang == lang;
+        let to = match (&self.partial, self.finals.back()) {
+            (Some(open), _) if same => open.span.end - NEAR,
+            (None, Some(last)) if same => last.span.end + TAIL,
+            _ => f64::NEG_INFINITY,
+        };
+        to >= end || (self.heard_to >= end + NEAR && !self.sounds(to.max(start - FADED), end + NEAR))
     }
 
     #[cfg(test)]
@@ -95,7 +136,7 @@ impl Theirs {
                 return Some(true);
             }
         }
-        let silent = self.heard_to >= end && self.loud_at < start - FADED;
+        let silent = self.heard_to >= end && self.loud.back().is_none_or(|l| l.1 < start - FADED);
         // Their finals come in order. In another language they tell nothing.
         let settled = self.lang == lang && self.finals.back().is_some_and(|t| t.span.end >= end);
         (self.over || silent || settled).then_some(false)
@@ -176,7 +217,6 @@ fn pieces(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Span;
 
     fn words(text: &str, start: f64, end: f64) -> Words {
         Words { settled: true, sure: true, text: text.into(), span: Span { start, end } }

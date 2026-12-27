@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use super::echo::Theirs;
 use super::{Cut, LAST_WORDS, QUEUE, RATE, Shared, TICK, Words, lock, spawn, too_slow};
 use crate::{Engine, Event, Heard, Hearing, Lang, Result, Span, Speaker, Why};
 
@@ -30,12 +31,12 @@ const TAIL: f64 = 1.0;
 const QUIET: Duration = Duration::from_secs(4);
 /// How long the microphone's words wait for what the loudspeakers said.
 const WAIT: Duration = Duration::from_secs(1);
-/// But only until so many seconds after they were said, where the engine has
-/// written down what the loudspeakers said by then: X-ASR on Windows takes 1.2.
-/// A Mac's may take more than 3, so there nothing is cut short.
-const WRITTEN: Option<f64> = if cfg!(windows) { Some(2.4) } else { None };
 /// And how many of them at most.
 const HELD: usize = 1000;
+
+/// The sentences that didn't have to wait until then as `Theirs::told`.
+#[cfg(test)]
+pub(super) static SOONER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The last seconds of sound.
 #[derive(Default)]
@@ -232,24 +233,8 @@ pub(super) struct Lane {
     floor: f64,
     /// The microphone's words that may be an echo, and until when they wait.
     held: VecDeque<(Instant, Words)>,
-    /// `WRITTEN`.
-    written: Option<f64>,
     /// The caller has a partial that nothing has replaced yet.
     shown: bool,
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Another `WRITTEN`, for what a test starts on its thread.
-    pub(crate) static OTHER_WRITTEN: std::cell::Cell<Option<Option<f64>>> = const { std::cell::Cell::new(None) };
-}
-
-fn written() -> Option<f64> {
-    #[cfg(test)]
-    if let Some(other) = OTHER_WRITTEN.get() {
-        return other;
-    }
-    WRITTEN
 }
 
 impl Lane {
@@ -280,7 +265,6 @@ impl Lane {
             partial: None,
             floor: 0.0,
             held: VecDeque::new(),
-            written: written(),
             shown: false,
         }
     }
@@ -409,26 +393,15 @@ impl Lane {
                 Heard::Downloading => self.shared.out.send(Event::Downloading),
                 // It was, before it got here.
                 Heard::Ready => {}
-                Heard::Partial(text, span) => self.fresh(Words::new(false, &text, self.base, span)),
+                Heard::Partial(text, span) => self.words(Instant::now() + WAIT, Words::new(false, &text, self.base, span)),
                 Heard::Final(text, span) => {
                     // One right before it fails may have been under way.
                     let sure = !matches!(heard.peek(), Some(Heard::Failed(_)));
-                    self.fresh(Words { sure, ..Words::new(true, &text, self.base, span) });
+                    self.words(Instant::now() + WAIT, Words { sure, ..Words::new(true, &text, self.base, span) });
                 }
                 Heard::Failed(why) => return self.breaks(why),
             }
         }
-    }
-
-    /// Words that the engine has just written.
-    fn fresh(&mut self, words: Words) {
-        let ago = (self.secs() - words.span.end).max(0.0);
-        let wait = match self.written {
-            // One that comes later than that: the loudspeakers' words may too.
-            Some(all) if ago < all && self.writes.is_none() => WAIT.min(Duration::from_secs_f64(all - ago)),
-            _ => WAIT,
-        };
-        self.words(Instant::now() + wait, words);
     }
 
     /// They wait `until` then if they may be an echo.
@@ -500,7 +473,18 @@ impl Lane {
     fn release_at(&mut self, all: bool, now: Instant) {
         let last = all || self.shared.ending.get().is_some_and(|e| e.0.elapsed() >= LAST_WORDS);
         while let Some((until, words)) = self.held.front() {
-            let clear = if words.text.is_empty() { Some(false) } else { lock(&self.shared.theirs).echo(words, self.lang) };
+            let clear = if words.text.is_empty() {
+                Some(false)
+            } else {
+                let mut theirs = lock(&self.shared.theirs);
+                let told = |t: &Theirs| self.engine.words_stay() && t.told(words, self.lang);
+                let echo = theirs.echo(words, self.lang);
+                #[cfg(test)]
+                if echo.is_none() && words.settled && now < *until && told(&theirs) {
+                    SOONER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                echo.or_else(|| told(&theirs).then_some(false))
+            };
             let late = last || now >= *until || self.held.len() > HELD;
             let Some(echo) = clear.or(late.then_some(false)) else { return };
             if let Some((_, mut words)) = self.held.pop_front() {

@@ -69,6 +69,7 @@ struct World {
     hurry: bool,
     /// Whatever hangs goes on.
     done: bool,
+    words_stay: bool,
 }
 
 struct Made(Arc<Mutex<World>>);
@@ -89,6 +90,10 @@ impl Engine for Made {
 
     fn catch_up_timeout(&self) -> Duration {
         if lock(&self.0).hurry { Duration::ZERO } else { FOREVER }
+    }
+
+    fn words_stay(&self) -> bool {
+        lock(&self.0).words_stay
     }
 
     fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {
@@ -702,46 +707,63 @@ fn a_sentence_that_still_waits_is_not_accounted_for() {
     assert!(side.missing(&got) > 0 && got.iter().any(|e| matches!(e, Event::Lost { .. })), "{got:?}");
 }
 
-/// The wait for what the loudspeakers said runs from the end of the words, at
-/// the same time as the pause and the engine: not after them.
+/// What the microphone said waits until the loudspeakers' side has got as far,
+/// however late that is, a second at most; and no longer than that takes, if
+/// the engine never takes a word back.
 #[test]
-fn the_wait_for_an_echo_runs_while_the_engine_writes() {
-    let written = Some(2.4);
-    // How long after its end a sentence is written down; then, by a clock of
-    // the test's own, when it still waits and when it doesn't any more.
-    for (written, writes, took, waits, gone) in [
-        (written, false, 1.9, 0.4, 0.8),
-        (written, false, 1.0, 0.9, 1.2),
-        // Much later than it should: the loudspeakers' words are late too.
-        (written, false, 2.6, 0.9, 1.2),
-        // It catches up, and so may theirs.
-        (written, true, 1.9, 0.9, 1.2),
-        (None, false, 1.9, 0.9, 1.2),
-    ] {
-        for echo in [false, true] {
-            let mut side = Side::new(Speaker::Mine, World::default());
-            side.step(Step::Gate(ZhTw, Gate::Opens)).unwrap();
-            side.step(Step::Ready(ZhTw)).unwrap();
-            side.give(1000);
-            side.catches_up();
-            let end = side.lane.secs() - took;
-            // They talk all the time.
-            lock(&side.lane.shared.theirs).sound(&[0.1], side.lane.secs());
-            side.lane.written = written;
-            side.lane.writes = writes.then(|| (side.lane.secs(), Instant::now()));
-            let text = "請談談你怎麼處理模型的幻覺";
-            let start = Instant::now();
-            side.lane.hear(vec![Heard::Final(text.into(), Span { start: end - 3.0, end })]);
-            let after = |secs: f64| start + Duration::from_secs_f64(secs);
-            side.lane.release_at(false, after(waits));
-            assert_eq!(side.lane.held.len(), 1, "{written:?}, {took} s: it doesn't wait");
-            if echo {
-                lock(&side.lane.shared.theirs).said(&Words::new(false, text, 0.0, Span { start: end - 3.0, end }));
+fn the_microphone_waits_for_what_the_loudspeakers_side_has_not_written_yet() {
+    const TEXT: &str = "請談談你怎麼處理模型的幻覺";
+    // By a clock of the test's own, for a sentence that is written down 1.9
+    // seconds after its end: what their side did, all in seconds from that end;
+    // and when the sentence is let go, by an engine whose words stay and by any.
+    type Loud = &'static [(f64, f64)];
+    let all: Loud = &[(-8.0, 1.9)];
+    let cases: [(&str, Loud, Option<(bool, f64)>, f64, f64); 8] = [
+        ("nothing written down yet", all, None, 1.0, 1.0),
+        ("not that far yet", all, Some((false, -1.0)), 1.0, 1.0),
+        ("only just that far: the last word may go on", all, Some((false, 0.1)), 1.0, 1.0),
+        ("written down beyond it", all, Some((false, 0.5)), 0.0, 1.0),
+        ("a sentence settled before, and they go on", all, Some((true, -1.0)), 1.0, 1.0),
+        ("a sentence settled before, and silence since", &[(-8.0, -0.7)], Some((true, -1.0)), 0.0, 1.0),
+        ("silence until later", &[(-8.0, -5.0), (0.5, 1.9)], None, 0.0, 1.0),
+        ("a word in between that isn't written down", &[(-8.0, -5.0), (-1.0, -0.8)], None, 1.0, 1.0),
+    ];
+    for (what, loud, wrote, stays, any) in cases {
+        for (words_stay, gone) in [(true, stays), (false, any)] {
+            for echo in [false, true] {
+                let mut side = Side::new(Speaker::Mine, World { words_stay, ..World::default() });
+                side.step(Step::Gate(ZhTw, Gate::Opens)).unwrap();
+                side.step(Step::Ready(ZhTw)).unwrap();
+                side.give(1000);
+                side.catches_up();
+                let end = side.lane.secs() - 1.9;
+                let shared = side.lane.shared.clone();
+                let mut t = -8.0;
+                while t < 1.9 {
+                    t += 0.02;
+                    let v = if loud.iter().any(|(a, b)| *a < t && t <= *b + 0.001) { 0.1 } else { 0.0 };
+                    lock(&shared.theirs).sound(&[v; PIECE], end + t);
+                }
+                if let Some((settled, to)) = wrote {
+                    lock(&shared.theirs).said(&Words::new(settled, "我們先看一下你的履歷", end + to - 2.0, Span { start: 0.0, end: 2.0 }));
+                }
+                let start = Instant::now();
+                side.lane.hear(vec![Heard::Final(TEXT.into(), Span { start: end - 3.0, end })]);
+                let after = |secs: f64| start + Duration::from_secs_f64(secs);
+                if gone > 0.0 {
+                    side.lane.release_at(false, after(0.7));
+                    assert_eq!(side.lane.held.len(), 1, "{what}, {words_stay}: it doesn't wait");
+                    if echo {
+                        // Their words come late.
+                        lock(&shared.theirs).said(&Words::new(false, TEXT, end - 3.0, Span { start: 0.0, end: 3.0 }));
+                        side.lane.release_at(false, after(0.7));
+                    }
+                }
+                side.lane.release_at(false, after(gone + 0.1));
+                assert!(side.lane.held.is_empty(), "{what}, {words_stay}: it waits too long");
+                let said = side.close().iter().any(|e| matches!(e, Event::Final { .. }));
+                assert_eq!(said, !echo || gone == 0.0, "{what}, {words_stay}");
             }
-            side.lane.release_at(false, after(if echo { waits } else { gone }));
-            assert!(side.lane.held.is_empty(), "{written:?}, {took} s: it waits too long");
-            let said = side.close().iter().any(|e| matches!(e, Event::Final { .. }));
-            assert_eq!(said, !echo, "{written:?}, {took} s");
         }
     }
 }

@@ -24,7 +24,7 @@ const FILES: [(&str, &str); 4] = [
     ("joiner.int8.onnx", "aedb7fa697b2ab43f20499826fff7c997eea7d67db77be97769aeeeb726e63b3"),
 ];
 /// So many seconds without a word end a sentence that has no full stop. The
-/// microphone's wait for the echo runs at the same time: `WRITTEN` in lane.rs.
+/// microphone's sentences then wait for the other side, see `told` in echo.rs.
 const PAUSE: f32 = 0.7;
 /// After a long silence the model misses the first words: it begins anew each
 /// time it has heard none for so many seconds,
@@ -41,13 +41,13 @@ const TAIL: usize = RATE as usize;
 /// [`Why::NoModel`].
 pub fn local() -> Arc<dyn Engine> {
     let beside = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()).map(|p| p.with_file_name("speech-model"));
-    Local::new(move || load(beside.as_deref().ok_or(Why::NoModel)?))
+    Local::new(true, move || load(beside.as_deref().ok_or(Why::NoModel)?))
 }
 
 /// The same with the model in this folder.
 pub fn local_from(folder: impl Into<PathBuf>) -> Arc<dyn Engine> {
     let folder = folder.into();
-    Local::new(move || load(&folder))
+    Local::new(true, move || load(&folder))
 }
 
 /// Every time it is loaded, once for an app: a file can go bad later too.
@@ -92,7 +92,7 @@ fn load(folder: &Path) -> Result<Arc<dyn Model>, Why> {
     c.model_config.transducer.decoder = next()?;
     c.model_config.transducer.joiner = next()?;
     c.model_config.num_threads = 2;
-    // What it has written it never takes back: `Talk` relies on it.
+    // What it has written it never takes back: `Talk` and `words_stay` rely on it.
     c.decoding_method = Some("greedy_search".into());
     c.enable_endpoint = true;
     c.rule1_min_trailing_silence = SILENCE;

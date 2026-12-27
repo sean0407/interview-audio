@@ -48,6 +48,7 @@ type Load = dyn Fn() -> Result<Arc<dyn Model>, Why> + Send + Sync;
 
 pub struct Local {
     model: Arc<Shared>,
+    words_stay: bool,
 }
 
 struct Shared {
@@ -68,13 +69,18 @@ impl Shared {
 }
 
 impl Local {
-    /// `load` runs on a thread of its own, at the first `open`.
-    pub fn new(load: impl Fn() -> Result<Arc<dyn Model>, Why> + Send + Sync + 'static) -> Arc<Local> {
-        Arc::new(Local { model: Arc::new(Shared { load: Box::new(load), loaded: Mutex::new(None) }) })
+    /// `load` runs on a thread of its own, at the first `open`. Whether the
+    /// model never takes a word back: see [`Engine::words_stay`].
+    pub fn new(words_stay: bool, load: impl Fn() -> Result<Arc<dyn Model>, Why> + Send + Sync + 'static) -> Arc<Local> {
+        Arc::new(Local { model: Arc::new(Shared { load: Box::new(load), loaded: Mutex::new(None) }), words_stay })
     }
 }
 
 impl Engine for Local {
+    fn words_stay(&self) -> bool {
+        self.words_stay
+    }
+
     fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {
         let (sound, from) = channel();
         let (working, gone) = channel();

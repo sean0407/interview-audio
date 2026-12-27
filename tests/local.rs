@@ -110,7 +110,7 @@ impl Stream for MadeStream {
 }
 
 fn made(kind: Kind, fault: Fault) -> Arc<Local> {
-    Local::new(move || Ok(Arc::new(Made { kind, fault, alive: Arc::new(()) })))
+    Local::new(false, move || Ok(Arc::new(Made { kind, fault, alive: Arc::new(()) })))
 }
 
 /// `secs` of silence with talk at these seconds.
@@ -177,7 +177,7 @@ fn the_last_words_come_at_the_end() {
 fn the_model_is_loaded_once() {
     let loads = Arc::new(AtomicUsize::new(0));
     let count = loads.clone();
-    let engine = Local::new(move || {
+    let engine = Local::new(false, move || {
         count.fetch_add(1, SeqCst);
         std::thread::sleep(Duration::from_secs(2));
         Ok(Arc::new(Made { kind: Kind::Streams, fault: Fault::None, alive: Arc::new(()) }))
@@ -192,7 +192,7 @@ fn the_model_is_loaded_once() {
 #[test]
 fn a_missing_model_is_told_and_looked_for_again() {
     let tries = AtomicUsize::new(0);
-    let engine = Local::new(move || match tries.fetch_add(1, SeqCst) {
+    let engine = Local::new(false, move || match tries.fetch_add(1, SeqCst) {
         0 => Err(Why::NoModel),
         _ => Ok(Arc::new(Made { kind: Kind::Streams, fault: Fault::None, alive: Arc::new(()) })),
     });
@@ -238,7 +238,7 @@ fn one_that_doesnt_keep_up_is_told() {
 fn dropped_it_lets_go_of_everything() {
     let alive = Arc::new(());
     let left: Weak<()> = Arc::downgrade(&alive);
-    let engine = Local::new({
+    let engine = Local::new(false, {
         let alive = alive.clone();
         move || Ok(Arc::new(Made { kind: Kind::Streams, fault: Fault::Slow(Duration::from_millis(300)), alive: alive.clone() }))
     });
@@ -313,11 +313,20 @@ fn a_session_changes_the_language() {
 #[test]
 fn a_session_without_a_model_doesnt_start() {
     let input = Input::Samples { theirs: vec![0.0; 48000], mine: vec![0.0; 48000], realtime: false };
-    match Session::start(input, ZH, Local::new(|| Err(Why::NoModel))) {
+    match Session::start(input, ZH, Local::new(false, || Err(Why::NoModel))) {
         Err(_) => {}
         Ok(session) => {
             let events = session.stop();
             assert_eq!(events.iter().filter(|e| matches!(e, Event::Lost { why: Why::NoModel, .. })).count(), 2, "{events:?}");
         }
+    }
+}
+
+/// Then the microphone waits less for an echo: only a model that is known to
+/// never take a word back may say so.
+#[test]
+fn whether_words_stay_is_said_by_who_makes_it() {
+    for words_stay in [false, true] {
+        assert_eq!(Local::new(words_stay, || Err(Why::NoModel)).words_stay(), words_stay);
     }
 }

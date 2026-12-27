@@ -225,6 +225,13 @@ pub trait Engine: Send + Sync {
     fn load_buffer(&self) -> Duration {
         Duration::from_secs(120)
     }
+
+    /// Whether a word, once written, is never taken back, and all before it is
+    /// written too. Then the microphone's words needn't wait any longer for an
+    /// echo once the other side has written down more than they lasted.
+    fn words_stay(&self) -> bool {
+        false
+    }
 }
 
 /// One side's transcriber. Its spans count from the first sample pushed to it.

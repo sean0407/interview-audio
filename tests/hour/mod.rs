@@ -209,6 +209,7 @@ fn an_hour_of_talk() {
 
     let mut wrong = vec![];
     let mut at_first = std::collections::HashMap::new();
+    let mut slowest = (f64::MIN, THEIRS, "");
     for block in 0..BLOCKS {
         for speaker in [THEIRS, MINE] {
             let (from, to) = (block as f64 * block_secs, (block + 1) as f64 * block_secs);
@@ -232,6 +233,11 @@ fn an_hour_of_talk() {
                 .filter(|s| s.after > 3.4)
                 .map(|s| settled.iter().filter(|w| w.0 == speaker && (w.1 - s.end).abs() < 1.0).map(|w| w.2 - s.end).reduce(f64::min).unwrap_or(f64::INFINITY))
                 .collect();
+            for (s, late) in here.iter().filter(|s| s.after > 3.4).zip(&late) {
+                if *late > slowest.0 {
+                    slowest = (*late, speaker, &s.text);
+                }
+            }
             let most = off.iter().fold(0.0f64, |m, x| m.max(x.1.abs()));
             println!(
                 "block {block} {speaker:?}: {} sentences, {:.1}% of {} tokens wrong, at most {missing} missing and {more} too many in a row; begins at most {most:.2} s off, {drift:+.2} s from the first time; settled at most {:.2} s after its end",
@@ -247,6 +253,11 @@ fn an_hour_of_talk() {
                 wrong.push(format!("block {block} {speaker:?}: settled too late or never: {late:.2?}\n{:?}", finals.iter().map(|w| (&w.1, w.2, w.3, w.4)).collect::<Vec<_>>()));
             }
         }
+    }
+    let (late, speaker, text) = slowest;
+    println!("slowest: {speaker:?} settled {late:.2} s after its end: {text}");
+    if late > 2.7 {
+        println!("::warning::the slowest sentence took {late:.2} s, more than the 2.7 it should; 3 is the limit");
     }
     // The first minutes fill what is kept anyway.
     // At the very end the sound given to the session is let go.
