@@ -98,6 +98,8 @@ pub struct Script {
     pub load_timeout: Option<Duration>,
     /// Likewise for [`Engine::catch_up_timeout`].
     pub catch_up_timeout: Option<Duration>,
+    /// Keeps the samples every `Hearing` gets, for [`Fake::sound`].
+    pub keeps_sound: bool,
 }
 
 /// What became of one `open` that succeeded.
@@ -110,8 +112,6 @@ pub struct Ear {
     pub from: f64,
     pub to: f64,
     pub samples: usize,
-    /// How many of them weren't silent.
-    pub sounding: usize,
     /// It got sound that isn't the [`voice`] of its side at that time, nor
     /// silence: scaled, filtered or moved.
     pub altered: bool,
@@ -122,6 +122,8 @@ pub struct Ear {
 #[derive(Default)]
 struct State {
     ears: Vec<Ear>,
+    /// What each of them got, if that is kept.
+    sounds: Vec<Vec<f32>>,
     /// Calls of `open`, per language.
     opens: [usize; 2],
     /// Threads that have called in and are still there.
@@ -147,6 +149,13 @@ impl Fake {
 
     pub fn ears(&self) -> Vec<Ear> {
         lock(&self.state).ears.clone()
+    }
+
+    /// All that the first `Hearing` of `speaker` got, if the script keeps it.
+    pub fn sound(&self, speaker: Speaker) -> Vec<f32> {
+        let state = lock(&self.state);
+        let id = state.ears.iter().position(|e| e.speaker == Some(speaker));
+        id.map_or_else(Vec::new, |i| state.sounds[i].clone())
     }
 
     /// Threads other than the maker's that called in and haven't ended.
@@ -202,7 +211,8 @@ impl Engine for Fake {
         }
         let mut state = lock(&self.state);
         let id = state.ears.len();
-        state.ears.push(Ear { lang, speaker: None, from: 0.0, to: 0.0, samples: 0, sounding: 0, altered: false, finished: false, dropped: false });
+        state.ears.push(Ear { lang, speaker: None, from: 0.0, to: 0.0, samples: 0, altered: false, finished: false, dropped: false });
+        state.sounds.push(Vec::new());
         drop(state);
         Ok(Box::new(Listening {
             script: self.script.clone(),
@@ -298,6 +308,9 @@ impl Hearing for Listening {
         arrive(&self.state, self.maker);
         {
             let mut state = lock(&self.state);
+            if self.script.keeps_sound {
+                state.sounds[self.id].extend_from_slice(samples);
+            }
             let ear = &mut state.ears[self.id];
             if ear.speaker.is_none()
                 && let Some(i) = samples.iter().position(|v| *v > 0.0)
@@ -316,7 +329,6 @@ impl Hearing for Listening {
                 });
             }
             ear.samples += samples.len();
-            ear.sounding += samples.iter().filter(|v| **v != 0.0).count();
             ear.to = ear.from + ear.samples as f64 / RATE;
         }
         let ear = self.ear();

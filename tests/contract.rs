@@ -1092,6 +1092,36 @@ mod 介面 {
         takes_over_after_a_while(Some(said(THEIRS, EN, 2.0, "one", 0.4, 0.7)));
     }
 
+    /// Taking over because time is up, what the old one had not settled is
+    /// settled as it was: those words are not said again.
+    #[test]
+    fn set_lang_that_takes_over_late_keeps_the_words_under_way() {
+        let engine = fake(Script {
+            lines: vec![
+                said(THEIRS, ZH, 1.5, "舊一", 0.4, 1.4),
+                saying(THEIRS, ZH, 3.0, "正在說的", 1.6, 2.9),
+                // Not up to their end, and no longer wanted.
+                said(THEIRS, EN, 3.2, "fragment", 1.6, 2.2),
+                said(THEIRS, EN, 8.0, "new", 7.0, 7.9),
+            ],
+            catch_up_timeout: Some(Duration::from_millis(2500)),
+            ..Script::default()
+        });
+        let mut r = run(&engine, 9.0);
+        r.until_final("舊一");
+        r.session.set_lang(EN);
+        r.until("Lang for them", |g| lang_of(g, THEIRS).is_some());
+        r.until_final("new");
+        let got = r.stop();
+        assert_eq!(texts(&got, THEIRS), ["舊一", "正在說的", "new"], "{got:?}");
+        at(&got, "正在說的", 1.6, 2.9);
+        let change = lang_of(&got, THEIRS).unwrap();
+        assert!(final_of(&got, "正在說的") < change, "{got:?}");
+        let Event::Lang { from, .. } = got[change] else { unreachable!() };
+        assert!(from >= 2.89, "from {from} voids them: {got:?}");
+        assert!(lost(&got).is_empty() && failed(&got).is_empty(), "{got:?}");
+    }
+
     #[test]
     fn set_lang_whose_new_one_breaks_before_it_caught_up_fails() {
         let engine = languages(
@@ -1690,20 +1720,77 @@ mod 介面_Input_喇叭回音 {
         (theirs, mine)
     }
 
-    /// The echo in the microphone is silenced before the engine; a voice over
-    /// it is not.
+    const RATE: usize = 48_000;
+
+    fn seconds(from: f64, to: f64) -> std::ops::Range<usize> {
+        (from * RATE as f64).round() as usize..(to * RATE as f64).round() as usize
+    }
+
+    /// What the engine gets of the microphone, all of the sound at once.
+    #[track_caller]
+    fn engine_gets(theirs: Vec<f32>, mine: Vec<f32>) -> Vec<f32> {
+        let engine = fake(Script { keeps_sound: true, ..Script::default() });
+        let len = mine.len();
+        let r = begin(Input::Samples { theirs, mine, realtime: false }, engine.clone());
+        eventually("all the sound", PATIENCE, || [THEIRS, MINE].iter().all(|s| engine.ears().iter().any(|e| e.speaker == Some(*s) && e.samples >= len)));
+        r.stop();
+        assert!(engine.ears().iter().all(|e| e.speaker != Some(THEIRS) || !e.altered), "{:?}", engine.ears());
+        engine.sound(MINE)
+    }
+
+    #[track_caller]
+    fn untouched(got: &[f32], mine: &[f32], range: std::ops::Range<usize>) {
+        let changed = range.clone().find(|&i| got[i] != mine[i]);
+        assert_eq!(changed.map(|i| i as f64 / RATE as f64), None, "the voice was changed in {range:?}, first at (seconds)");
+    }
+
+    /// Once the echo has had time to be measured, it is silent to the engine,
+    /// and a voice over it comes through whole.
     #[test]
     fn the_loudspeakers_echo_is_silent_to_the_engine() {
-        let (theirs, mine) = through_loudspeakers(3.0, &[(0.0, 0.2), (2.0, 2.5)]);
-        let engine = fake(Script::default());
-        let r = begin(Input::Samples { theirs, mine, realtime: false }, engine.clone());
-        let ear = |side| engine.ears().into_iter().find(|e| e.speaker == Some(side));
-        eventually("all the sound", PATIENCE, || [THEIRS, MINE].iter().all(|s| ear(*s).is_some_and(|e| e.samples >= 144_000)));
-        r.stop();
-        let mine = ear(MINE).unwrap();
-        // 0.7 s of voice, and the gate may stay open a little after it.
-        assert!((31_000..70_000).contains(&mine.sounding), "{} samples of sound", mine.sounding);
-        assert!(!ear(THEIRS).unwrap().altered, "{:?}", engine.ears());
+        let theirs = talking(voice_loud(8.0), 1.0);
+        // The room hands it to the microphone 100 ms later, much quieter.
+        let mut mine = vec![0.0; theirs.len()];
+        for i in RATE / 10..mine.len() {
+            mine[i] = theirs[i - RATE / 10] * 0.2;
+        }
+        let own = voice(MINE, 8.0);
+        let words = [seconds(0.0, 0.2), seconds(5.2, 5.6), seconds(6.3, 6.7)];
+        for w in &words {
+            mine[w.clone()].copy_from_slice(&own[w.clone()]);
+        }
+        let got = engine_gets(theirs, mine.clone());
+        for w in &words {
+            untouched(&got, &mine, w.clone());
+        }
+        // The gate may stay open for half a second after the voice.
+        let echo_alone = [seconds(4.0, 5.2), seconds(6.1, 6.3), seconds(7.2, 8.0)];
+        for range in echo_alone {
+            assert!(mine[range.clone()].iter().any(|v| *v != 0.0), "no echo to leave out in {range:?}");
+            let heard = got[range.clone()].iter().filter(|v| **v != 0.0).count();
+            assert_eq!(heard, 0, "samples of echo in {range:?}");
+        }
+    }
+
+    /// With headphones the microphone hears none of them: both talking at the
+    /// same time changes nothing, however softly the person speaks.
+    #[test]
+    fn without_an_echo_the_engine_gets_the_microphone_as_it_is() {
+        let theirs = talking(voice_loud(12.0), 1.0);
+        let own = voice(MINE, 12.0);
+        // Half a second of talk in every 0.7, out of step with theirs; after 2
+        // seconds every other one softly.
+        let mine: Vec<f32> = own
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let (nth, at) = (i / 33_600, i % 33_600);
+                let soft = i >= 2 * RATE && nth % 2 == 1;
+                if at >= 24_000 { 0.0 } else if soft { v * 0.1 } else { *v }
+            })
+            .collect();
+        let got = engine_gets(theirs, mine.clone());
+        untouched(&got, &mine, 0..mine.len());
     }
 
     /// No echo has been heard in this session (headphones): short answers that
