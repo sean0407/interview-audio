@@ -75,6 +75,10 @@ fn crashed() -> Why {
     Why::Failed("the transcriber crashed".into())
 }
 
+fn too_long() -> Why {
+    Why::Failed("the transcriber took too long to load".into())
+}
+
 fn failed(e: anyhow::Error) -> Why {
     Why::Failed(format!("{e:#}"))
 }
@@ -577,7 +581,7 @@ impl Lane {
             return Ok(None);
         }
         if c.alive.elapsed() >= self.engine.load_timeout() {
-            return Err(Why::Failed("the transcriber took too long to load".into()));
+            return Err(too_long());
         }
         Ok(Some(c))
     }
@@ -709,7 +713,14 @@ impl Lane {
             }
             let open = coming.iter().any(|c| matches!(c.stage, Stage::Loading(_) | Stage::CatchingUp(..)));
             let opening = coming.iter().any(|c| matches!(c.stage, Stage::Opening(_)));
-            if open || !opening || self.too_late(since) {
+            if open || !opening {
+                return;
+            }
+            if self.too_late(since) {
+                // With only its device gone, that is why.
+                if self.shared.ending.get().is_some() {
+                    coming.iter_mut().filter(|c| matches!(c.stage, Stage::Opening(_))).for_each(|c| c.stage = Stage::Broken(too_long()));
+                }
                 return;
             }
             self.release(false);

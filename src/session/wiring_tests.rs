@@ -738,6 +738,37 @@ fn a_side_that_fails_to_open_after_it_stops_is_lost() {
     assert_eq!(got.last(), Some(&Event::Stopped));
 }
 
+/// It hasn't opened when `stop` has to return: that is said too, and one that
+/// opens later is let go without a word.
+#[test]
+fn a_side_that_never_opens_after_it_stops_is_lost() {
+    const { assert!(RETURN.as_millis() < 5000) };
+    let returned = Arc::new(AtomicBool::new(false));
+    let r = returned.clone();
+    let fake = engine(vec![says(Speaker::Theirs, f64::INFINITY, "請自我介紹"), says(Speaker::Mine, f64::INFINITY, "好我叫小明")]);
+    let e = Gated(fake.clone(), AtomicUsize::new(0), Arc::default(), move |nth, _| (nth == 0 || r.load(SeqCst)).then_some(true));
+    let (s, d) = clocked_with(CALL, Arc::new(e), vec![]);
+    let s = s.unwrap();
+    let shared = s.shared.clone();
+    d.play(0..50, &BOTH);
+    let got = s.stop();
+    let (words, lost) = (finals(&got), lost(&got));
+    assert_eq!(words.len(), 1, "{got:?}");
+    assert!(matches!(&lost[..], [(speaker, Why::Failed(why))] if *speaker != words[0].0 && why.contains("too long")), "{got:?}");
+    assert_eq!(got.last(), Some(&Event::Stopped));
+    // Only now does it open.
+    returned.store(true, SeqCst);
+    let t = Instant::now();
+    while fake.ears().len() < 2 || fake.ears().iter().any(|e| !e.dropped) {
+        assert!(t.elapsed() < FOREVER, "it is kept: {:?}", fake.ears());
+        sleep(TICK);
+    }
+    assert_eq!(fake.ears()[1].samples, 0);
+    let (to, late) = sync_channel(CHANNEL);
+    shared.out.pump(to);
+    assert_eq!(late.try_iter().count(), 0, "nothing comes after `Stopped`");
+}
+
 /// The old language broke, its last sentence still waits to be compared with
 /// what the loudspeakers said, and the new one never opens.
 #[test]
@@ -817,6 +848,94 @@ fn the_last_words_come_though_the_last_sound_is_refused() {
     assert_eq!(finals(&got), [(Speaker::Room, "最後的話")], "{got:?}");
     assert_eq!(lost(&got), [(Speaker::Room, Why::Failed("no more".into()))]);
     assert_eq!(got.last(), Some(&Event::Stopped));
+}
+
+/// Takes a part of the first sound it gets, and no more. It is ready only
+/// once the session is stopped, or not at all.
+struct Part {
+    ready: bool,
+    shared: OnceLock<Arc<Shared>>,
+    /// The side has seen that it is ready, and gone on.
+    seen: AtomicBool,
+}
+
+impl Part {
+    fn stopped(&self) -> bool {
+        self.shared.get().is_some_and(|s| s.ending.get().is_some())
+    }
+}
+
+struct PartEar(Arc<Part>, bool, bool);
+
+struct Parts(Arc<Part>);
+
+impl Engine for Parts {
+    fn open(&self, _: Lang) -> Result<Box<dyn Hearing>> {
+        Ok(Box::new(PartEar(self.0.clone(), false, false)))
+    }
+}
+
+impl Hearing for PartEar {
+    fn push(&mut self, _: &[f32]) -> Result<()> {
+        self.2 = true;
+        bail!("no more")
+    }
+
+    fn poll(&mut self) -> Vec<Heard> {
+        if self.1 {
+            self.0.seen.store(true, SeqCst);
+        } else if self.0.ready && self.0.stopped() {
+            self.1 = true;
+            return vec![Heard::Ready];
+        }
+        vec![]
+    }
+
+    fn finish(self: Box<Self>) -> Vec<Heard> {
+        if self.2 { vec![Heard::Final("最後的話".into(), Span { start: 0.2, end: 0.8 })] } else { vec![] }
+    }
+}
+
+impl Drop for PartEar {
+    fn drop(&mut self) {
+        self.0.seen.store(true, SeqCst);
+    }
+}
+
+/// The sound isn't over before the side has seen that the engine is ready.
+struct Holds(Clocked, Arc<Part>);
+
+impl Devices for Holds {
+    fn now(&self) -> f64 {
+        let t = Instant::now();
+        while self.1.ready && self.1.stopped() && !self.1.seen.load(SeqCst) && t.elapsed() < FOREVER {
+            sleep(Duration::from_millis(1));
+        }
+        self.0.now()
+    }
+
+    fn listen(&self, wanted: Wanted, to: SyncSender<Caught>) -> Result<(Box<dyn Send>, Missing)> {
+        self.0.listen(wanted, to)
+    }
+}
+
+/// The same with an engine that has just loaded, or hasn't quite: it gets all
+/// that has waited only at the end.
+#[test]
+fn the_last_words_come_though_an_engine_just_loaded_refuses() {
+    for ready in [true, false] {
+        let part = Arc::new(Part { ready, shared: OnceLock::new(), seen: AtomicBool::new(false) });
+        let d = Arc::new(Holds(Clocked::new(vec![]), part.clone()));
+        let s = Session::listen(Input::Room { mic: None }, Lang::ZhTw, Arc::new(Parts(part.clone())), d.clone()).unwrap();
+        let _ = part.shared.set(s.shared.clone());
+        d.0.play(0..50, &[(0, MY_VOICE.1)]);
+        // So that the side has it before the end.
+        sleep(Duration::from_millis(200));
+        let got = s.stop();
+        assert_eq!(finals(&got), [(Speaker::Room, "最後的話")], "ready: {ready}, {got:?}");
+        assert_eq!(lost(&got), [(Speaker::Room, Why::Failed("no more".into()))], "ready: {ready}");
+        assert_eq!(got.last(), Some(&Event::Stopped));
+    }
 }
 
 /// While there is an echo the microphone's last pieces are held back: when it
