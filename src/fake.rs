@@ -98,6 +98,8 @@ pub struct Script {
     pub load_timeout: Option<Duration>,
     /// Likewise for [`Engine::catch_up_timeout`].
     pub catch_up_timeout: Option<Duration>,
+    /// And for [`Engine::load_buffer`].
+    pub load_buffer: Option<Duration>,
     /// Keeps the samples every `Hearing` gets, for [`Fake::sound`].
     pub keeps_sound: bool,
 }
@@ -196,6 +198,10 @@ impl Engine for Fake {
 
     fn catch_up_timeout(&self) -> Duration {
         self.script.catch_up_timeout.unwrap_or(Duration::from_secs(15))
+    }
+
+    fn load_buffer(&self) -> Duration {
+        self.script.load_buffer.unwrap_or(Duration::from_secs(120))
     }
 
     fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {

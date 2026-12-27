@@ -87,7 +87,8 @@ pub struct Session {
 }
 
 impl Session {
-    /// An error if neither side can be opened; one that can't is `Lost`.
+    /// `Ok` once at least one side is open; one that can't be is `Lost`. An
+    /// error if neither can, or neither has after 10 seconds.
     pub fn start(input: Input, lang: Lang, engine: Arc<dyn Engine>) -> Result<Session> {
         session::Session::start(input, lang, engine).map(|inner| Session { inner })
     }
@@ -104,8 +105,8 @@ impl Session {
     }
 
     /// The events that are left, with `Stopped`. Sound capture ends within 2
-    /// seconds; this returns within 5, with what `finish` gave within 4.
-    /// Dropping the session instead returns within 2.
+    /// seconds; this returns within 5, collecting the events included, with
+    /// what was given within 4. Dropping the session instead returns within 2.
     pub fn stop(self) -> Vec<Event> {
         self.inner.stop()
     }
@@ -123,10 +124,18 @@ pub trait Engine: Send + Sync {
     }
 
     /// How long a new language, once it is ready and hears the last seconds,
-    /// may go without any text before it takes over from then on, voiding
-    /// nothing. Only a stand-in engine says anything else than this.
+    /// may take to catch up with the old one. Then, whether it has heard words
+    /// or not, it takes over from that moment on, voiding nothing. Only a
+    /// stand-in engine says anything else than this.
     fn catch_up_timeout(&self) -> Duration {
         Duration::from_secs(15)
+    }
+
+    /// How much sound is kept for the first model of a side while it loads, to
+    /// be heard once it is `Ready`. With more than this the side is `Lost`.
+    /// Only a stand-in engine says anything else than this.
+    fn load_buffer(&self) -> Duration {
+        Duration::from_secs(120)
     }
 }
 
