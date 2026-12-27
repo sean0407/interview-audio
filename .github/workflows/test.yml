@@ -31,6 +31,7 @@ jobs:
             grep '^SKIPPED ' "$RUNNER_TEMP/test.log" | sed 's/^SKIPPED /- /' || echo "Nothing."
           } >> "$GITHUB_STEP_SUMMARY"
       - run: cargo test --release --locked --lib two_hours -- --ignored
+      - run: cargo test --release --locked --lib release_build
   windows:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: windows-latest

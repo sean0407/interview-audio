@@ -48,14 +48,62 @@ func readFully(_ p: UnsafeMutableRawPointer, _ count: Int) -> Int {
     return got
 }
 
+/// Sound on its way to the model. Once 10 seconds wait, nothing more is read:
+/// the rest waits in the program that started this one, which then knows when
+/// the model doesn't keep up.
+final class Backlog: @unchecked Sendable {
+    private let changed = NSCondition()
+    private var waiting: [AnalyzerInput] = []
+    private var asks: CheckedContinuation<AnalyzerInput?, Never>?
+    private var over = false
+
+    /// Pieces of 0.1 s.
+    private let most = 100
+
+    func put(_ piece: AnalyzerInput) {
+        changed.lock()
+        while waiting.count >= most { changed.wait() }
+        let asked = asks
+        asks = nil
+        if asked == nil { waiting.append(piece) }
+        changed.unlock()
+        asked?.resume(returning: piece)
+    }
+
+    func finish() {
+        changed.lock()
+        over = true
+        let asked = asks
+        asks = nil
+        changed.unlock()
+        asked?.resume(returning: nil)
+    }
+
+    /// For one that asks at a time. Nil at the end.
+    func next() async -> AnalyzerInput? {
+        await withCheckedContinuation { asked in
+            changed.lock()
+            if waiting.isEmpty && !over {
+                asks = asked
+                changed.unlock()
+                return
+            }
+            let piece = waiting.isEmpty ? nil : waiting.removeFirst()
+            changed.signal()
+            changed.unlock()
+            asked.resume(returning: piece)
+        }
+    }
+}
+
 /// 48 kHz mono samples from standard input, as the model wants them.
 final class Input: @unchecked Sendable {
     let from = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false)!
     let to: AVAudioFormat
     let converter: AVAudioConverter
-    let sink: AsyncStream<AnalyzerInput>.Continuation
+    let sink: Backlog
 
-    init(to: AVAudioFormat, sink: AsyncStream<AnalyzerInput>.Continuation) throws {
+    init(to: AVAudioFormat, sink: Backlog) throws {
         guard let c = AVAudioConverter(from: from, to: to) else { throw Failure(errorDescription: "cannot convert the sound") }
         c.primeMethod = .none
         (self.to, self.converter, self.sink) = (to, c, sink)
@@ -88,7 +136,7 @@ final class Input: @unchecked Sendable {
             }
             if c.frameLength > 0 {
                 any = true
-                sink.yield(AnalyzerInput(buffer: c))
+                sink.put(AnalyzerInput(buffer: c))
             }
             if got < frames { break }
         }
@@ -113,6 +161,15 @@ func fetch(_ transcriber: SpeechTranscriber) async throws {
 
 func run() async throws {
     let wanted = CommandLine.arguments.dropFirst().first ?? "zh-TW"
+    #if TESTING
+        // For a test: a model that is stuck, on a Mac that needn't have one.
+        if wanted == "stuck" {
+            emit("ready")
+            let pcm = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+            try Input(to: pcm, sink: Backlog()).run()
+            return
+        }
+    #endif
     guard SpeechTranscriber.isAvailable, let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: wanted)) else {
         throw NoModel()
     }
@@ -127,7 +184,8 @@ func run() async throws {
     }
     guard let pcm = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else { throw NoModel() }
     let analyzer = SpeechAnalyzer(modules: [transcriber])
-    let (stream, sink) = AsyncStream<AnalyzerInput>.makeStream()
+    let sink = Backlog()
+    let stream = AsyncStream { await sink.next() }
     let results = Task {
         do {
             for try await r in transcriber.results {

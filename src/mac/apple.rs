@@ -35,7 +35,10 @@ pub fn apple() -> Arc<Apple> {
 
 impl Engine for Apple {
     fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {
-        Ok(Box::new(Program::start(lang)?))
+        Ok(Box::new(Program::start(match lang {
+            Lang::ZhTw => "zh-TW",
+            Lang::EnUs => "en-US",
+        })?))
     }
 }
 
@@ -43,10 +46,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Next to the app's own program, or where the build put it.
+/// Next to the app's own program. A debug build, whose tests and examples are
+/// elsewhere, also looks where it was built; a release build doesn't know that
+/// path, which names who built it.
 fn transcriber() -> Result<PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()).map(|p| p.with_file_name("interview-transcriber"));
-    [beside, Some(PathBuf::from(env!("INTERVIEW_TRANSCRIBER")))].into_iter().flatten().find(|p| p.exists()).context("interview-transcriber is missing")
+    #[cfg(debug_assertions)]
+    let built = Some(PathBuf::from(env!("INTERVIEW_TRANSCRIBER")));
+    #[cfg(not(debug_assertions))]
+    let built = None;
+    [beside, built].into_iter().flatten().find(|p| p.exists()).context("interview-transcriber is missing")
 }
 
 /// What the program said.
@@ -114,18 +123,16 @@ struct Program {
     /// Samples on their way to it.
     waiting: Arc<AtomicUsize>,
     child: Arc<Mutex<Child>>,
+    /// A thread reads what it says, and cleans up after it.
+    read: bool,
     said: Arc<Mutex<Said>>,
     /// Disconnected once the program is gone and all it said is in `said`.
     gone: Receiver<()>,
 }
 
 impl Program {
-    fn start(lang: Lang) -> Result<Program> {
+    fn start(locale: &str) -> Result<Program> {
         let mut command = Command::new(transcriber()?);
-        let locale = match lang {
-            Lang::ZhTw => "zh-TW",
-            Lang::EnUs => "en-US",
-        };
         command.arg(locale).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = {
             // One at a time: a program that is started just then could get this
@@ -138,7 +145,7 @@ impl Program {
         // From here on, dropping it ends the program.
         let (sound, from) = channel();
         let (working, gone) = channel();
-        let program = Program { sound: Some(sound), waiting: Arc::default(), child: Arc::new(Mutex::new(child)), said: Arc::default(), gone };
+        let mut program = Program { sound: Some(sound), waiting: Arc::default(), child: Arc::new(Mutex::new(child)), read: false, said: Arc::default(), gone };
         let (Some(input), Some(output)) = (input, output) else { bail!("starting the transcriber") };
         // An app may leave SIGPIPE as it is outside Rust: without this, a
         // transcriber that dies would take the app with it. From sys/fcntl.h;
@@ -168,19 +175,20 @@ impl Program {
             }
             drop(working);
         };
-        if let Err(e) = spawn("text from sound", reads) {
-            // Nobody else would.
-            let _ = lock(&program.child).kill();
-            let _ = lock(&program.child).wait();
-            return Err(e);
-        }
+        spawn("text from sound", reads)?;
+        program.read = true;
         Ok(program)
     }
 
     fn end(&mut self) {
         self.sound = None;
-        // This also ends a write that waits. Whoever reads from it cleans up.
-        let _ = lock(&self.child).kill();
+        // This also ends a write that waits. Whoever reads from it cleans up,
+        // so that this returns at once.
+        let mut child = lock(&self.child);
+        let _ = child.kill();
+        if !self.read {
+            let _ = child.wait();
+        }
     }
 }
 
@@ -316,8 +324,60 @@ mod tests {
         assert_eq!(said(&["partial\t0\t1\tso", "partial\t0\t1\t", "nomodel"]).len(), 3, "it took them back");
     }
 
+    /// The program runs, but its model doesn't: the sound mustn't pile up there
+    /// unnoticed. Only a debug build has such a model.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_model_that_is_stuck_is_told() {
+        if !can_run() {
+            return;
+        }
+        let mut p = Program::start("stuck").unwrap();
+        let second = vec![0.1; 48000];
+        for i in 0..120 {
+            p.push(&second).unwrap_or_else(|e| panic!("2 minutes it must take, not {i} seconds: {e}"));
+        }
+        let mut told = None;
+        for i in 120..600 {
+            // As fast as it reads, so that only a stop counts.
+            let t = Instant::now();
+            while p.waiting.load(SeqCst) > WAITING - 48000 && t.elapsed() < Duration::from_secs(1) {
+                sleep(Duration::from_millis(1));
+            }
+            if let Err(e) = p.push(&second) {
+                told = Some((i, e.to_string()));
+                break;
+            }
+        }
+        let (secs, why) = told.expect("10 minutes went into a model that hears nothing");
+        assert!((180..220).contains(&secs) && why.contains("keep up"), "{secs} seconds: {why}");
+    }
+
+    /// Also if nothing reads what it says, so that nothing cleans up later.
+    #[test]
+    fn a_program_that_is_dropped_leaves_nothing_behind() {
+        let child = Command::new("/bin/sleep").arg("60").stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let t = Instant::now();
+        drop(Program { sound: None, waiting: Arc::default(), child: Arc::new(Mutex::new(child)), read: false, said: Arc::default(), gone: channel().1 });
+        assert!(t.elapsed() < Duration::from_millis(500));
+        // SAFETY: a plain call that does nothing to it. A zombie still counts.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "a zombie is left");
+    }
+
+    /// Where it was built is nobody's business, and names who built it.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "a debug build looks there: cargo test --release --lib release_build")]
+    fn a_release_build_doesnt_say_where_it_was_built() {
+        let own = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        // Put together here, or it would find itself.
+        let path = ["out", "interview-transcriber"].join("/");
+        assert!(!own.windows(path.len()).any(|w| w == path.as_bytes()), "{path} is in it");
+    }
+
     /// The program itself: a language that Apple has no model for.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "the program isn't beside a test")]
     fn the_program_says_that_there_is_no_model() {
         let o = Command::new(transcriber().unwrap()).arg("tlh-KX").stdin(Stdio::piped()).output().unwrap();
         assert!(!o.status.success());
