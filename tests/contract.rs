@@ -373,6 +373,10 @@ mod 介面 {
     }
 
     impl Engine for Flawed {
+        fn load_timeout(&self) -> Duration {
+            self.0.load_timeout()
+        }
+
         fn open(&self, lang: Lang) -> interview_audio::Result<Box<dyn Hearing>> {
             Ok(Box::new(FlawedEar { ear: self.0.open(lang)?, flaw: self.1, pushed: false, opened: Instant::now(), told: false }))
         }
@@ -784,7 +788,7 @@ mod 介面 {
         for works in [true, false] {
             let en = Model { refuses: if works { vec![] } else { (0..100).collect() }, ..Model::default() };
             let engine = languages(en, vec![line(MINE, ZH, 0.5, What::Fail(Why::NoDevice))]);
-            let mut r = run(&engine, 600.0);
+            let mut r = run(&engine, 60.0);
             r.until("Lost", |g| !lost(g).is_empty());
             r.session.set_lang(EN);
             r.until("an answer", |g| changed(g).len() + failed(g).len() >= 1);
@@ -800,7 +804,8 @@ mod 介面 {
         let mut r = run(&engine, 5.0);
         r.until_ready();
         r.session.set_lang(EN);
-        eventually("English opened", PATIENCE, || engine.opens() > 2);
+        // By both sides, or one may never have seen the wish.
+        eventually("English opened", PATIENCE, || engine.opens() == 4);
         answered_at_once(&mut r, &engine, ZH);
         r.until_final("中");
         let got = r.stop();
@@ -916,7 +921,7 @@ mod 介面 {
     #[test]
     fn set_lang_to_the_language_in_use_does_not_wait_for_the_model() {
         let engine = fake(Script { zh: slow(3.0), ..Script::default() });
-        let mut r = run(&engine, 600.0);
+        let mut r = run(&engine, 60.0);
         answered_at_once(&mut r, &engine, ZH);
         assert!(!r.got.iter().any(|e| matches!(e, Event::Ready(_))), "{:?}", r.got);
         r.until_ready();
@@ -1049,18 +1054,16 @@ mod 介面 {
         assert!(lost(&got).is_empty() && failed(&got).is_empty(), "{got:?}");
     }
 
-    /// The new language hears nothing in the sound: it takes over from now.
-    #[test]
-    fn set_lang_with_no_words_in_the_new_one_takes_over_after_a_while() {
-        let engine = fake(Script {
-            lines: vec![
-                said(THEIRS, ZH, 1.5, "舊一", 0.4, 1.4),
-                said(THEIRS, ZH, 2.5, "舊二", 1.6, 2.4),
-                said(THEIRS, EN, 8.0, "new", 7.0, 7.9),
-            ],
-            catch_up_timeout: Some(Duration::from_millis(1500)),
-            ..Script::default()
-        });
+    /// The new language hasn't caught up in time, having said `early` or
+    /// nothing: it takes over from now.
+    fn takes_over_after_a_while(early: Option<Line>) {
+        let mut lines = vec![
+            said(THEIRS, ZH, 1.5, "舊一", 0.4, 1.4),
+            said(THEIRS, ZH, 2.5, "舊二", 1.6, 2.4),
+            said(THEIRS, EN, 8.0, "new", 7.0, 7.9),
+        ];
+        lines.extend(early);
+        let engine = fake(Script { lines, catch_up_timeout: Some(Duration::from_millis(1500)), ..Script::default() });
         let mut r = run(&engine, 9.0);
         r.until_final("舊一");
         let asked_at = heard_to(&engine, ZH, THEIRS);
@@ -1076,6 +1079,17 @@ mod 介面 {
         let got = r.stop();
         assert_eq!(texts(&got, THEIRS), ["舊一", "舊二", "new"], "nothing is void: {got:?}");
         assert!(lost(&got).is_empty() && failed(&got).is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn set_lang_with_no_words_in_the_new_one_takes_over_after_a_while() {
+        takes_over_after_a_while(None);
+    }
+
+    /// Words, but not up to the end of the old ones: the same.
+    #[test]
+    fn set_lang_that_never_quite_catches_up_takes_over_after_a_while() {
+        takes_over_after_a_while(Some(said(THEIRS, EN, 2.0, "one", 0.4, 0.7)));
     }
 
     #[test]
@@ -1139,6 +1153,7 @@ mod 介面 {
         assert!(heard_to(&engine, EN, THEIRS) >= 4.95, "lost while the new one still might work: {:?}", r.got);
         let got = r.stop();
         assert_eq!(lost(&got), [(THEIRS, Why::NoDevice)], "{got:?}");
+        assert!(failed(&got).is_empty(), "`Lost` says it all: {got:?}");
         assert_eq!(lang_of(&got, THEIRS), None, "{got:?}");
         assert_eq!(texts(&got, THEIRS), ["舊一"], "{got:?}");
     }
@@ -1153,7 +1168,7 @@ mod 介面 {
     fn a_model_that_never_loads_is_given_up() {
         let engine = fake(Script { zh: never(), load_timeout: Some(Duration::from_millis(1500)), ..Script::default() });
         let t = Instant::now();
-        let mut r = run(&engine, 600.0);
+        let mut r = run(&engine, 60.0);
         r.until("both Lost", |g| lost(g).len() == 2);
         assert!(t.elapsed() >= Duration::from_millis(1400), "given up after {:?}", t.elapsed());
         assert!(t.elapsed() < Duration::from_secs(8), "given up after {:?}", t.elapsed());
@@ -1165,7 +1180,7 @@ mod 介面 {
     fn each_Downloading_gives_the_model_more_time() {
         let model = Model { downloads: true, download_every: Duration::from_millis(700), ..slow(4.0) };
         let engine = fake(Script { zh: model, load_timeout: Some(Duration::from_secs(2)), ..Script::default() });
-        let mut r = run(&engine, 600.0);
+        let mut r = run(&engine, 60.0);
         r.until("Ready or Lost", |g| g.iter().filter(|e| matches!(e, Event::Ready(_) | Event::Lost { .. })).count() == 2);
         let got = r.stop();
         assert!(lost(&got).is_empty(), "{got:?}");
@@ -1175,7 +1190,7 @@ mod 介面 {
     #[test]
     fn set_lang_to_a_model_that_never_loads_fails() {
         let engine = fake(Script { en: never(), load_timeout: Some(Duration::from_millis(1500)), ..Script::default() });
-        let mut r = run(&engine, 600.0);
+        let mut r = run(&engine, 60.0);
         r.until_ready();
         let t = Instant::now();
         r.session.set_lang(EN);
@@ -1205,7 +1220,7 @@ mod 介面 {
             ..Script::default()
         });
         let t = Instant::now();
-        let mut r = run(&engine, 600.0);
+        let mut r = run(&engine, 60.0);
         r.until_ready();
         eventually("sound up to 2.2 s", PATIENCE, || engine.ears().iter().filter(|e| e.to > 2.2).count() == 2);
         let asked = t.elapsed().as_secs_f64();
@@ -1233,7 +1248,7 @@ mod 介面 {
     fn stop_before_the_model_is_there() {
         let never = Model { ready_after: Duration::from_secs(3600), downloads: true, ..Model::default() };
         let engine = fake(Script { zh: never, ..Script::default() });
-        let mut r = run(&engine, 600.0);
+        let mut r = run(&engine, 60.0);
         r.until("Downloading", |g| g.contains(&Event::Downloading));
         r.stop();
         all_closed(&engine, CLOSE);
@@ -1242,7 +1257,7 @@ mod 介面 {
     #[test]
     fn stop_while_another_language_is_loading() {
         let engine = languages(slow(3600.0), vec![]);
-        let mut r = run(&engine, 600.0);
+        let mut r = run(&engine, 60.0);
         r.until_ready();
         r.session.set_lang(EN);
         eventually("English opened", PATIENCE, || engine.opens() > 2);
@@ -1304,7 +1319,7 @@ mod 不變的規則 {
     #[test]
     fn rule2_after_stop_everything_is_closed() {
         let engine = fake(Script::default());
-        let mut r = run(&engine, 600.0);
+        let mut r = run(&engine, 60.0);
         r.until_ready();
         r.stop();
         all_closed(&engine, CLOSE);
@@ -1316,7 +1331,7 @@ mod 不變的規則 {
     #[test]
     fn rule2_dropping_closes_everything() {
         let engine = fake(Script::default());
-        let mut r = run(&engine, 600.0);
+        let mut r = run(&engine, 60.0);
         r.until_ready();
         let t = Instant::now();
         drop(r);
@@ -1329,7 +1344,7 @@ mod 不變的規則 {
     #[test]
     fn rule2_a_stuck_finish_does_not_hold_up_stop() {
         let engine = fake(Script { finish_takes: Duration::from_secs(7), ..Script::default() });
-        let mut r = run(&engine, 600.0);
+        let mut r = run(&engine, 60.0);
         r.until_ready();
         r.stop();
         all_closed(&engine, Duration::from_secs(8));
@@ -1338,7 +1353,7 @@ mod 不變的規則 {
     #[test]
     fn rule2_a_stuck_finish_does_not_hold_up_drop() {
         let engine = fake(Script { finish_takes: Duration::from_secs(7), ..Script::default() });
-        let mut r = run(&engine, 600.0);
+        let mut r = run(&engine, 60.0);
         r.until_ready();
         let t = Instant::now();
         drop(r);
@@ -1360,7 +1375,7 @@ mod 不變的規則 {
     fn threads_counted_alone() {
         let before = process_threads();
         for stop in [true, false] {
-            let mut r = begin(samples(600.0, true), fake(Script::default()));
+            let mut r = begin(samples(60.0, true), fake(Script::default()));
             r.until_ready();
             if stop {
                 r.stop();
@@ -1464,7 +1479,7 @@ mod 不變的規則 {
             line(THEIRS, ZH, 0.5, What::Flood(50_000)),
             line(MINE, ZH, 1.5, What::Fail(Why::NoDevice)),
         ]));
-        let r = run(&engine, 600.0);
+        let r = run(&engine, 60.0);
         eventually("listening goes on", PATIENCE, || engine.ears().iter().any(|e| e.speaker == Some(THEIRS) && e.to > 3.0));
         let t = Instant::now();
         r.session.set_lang(EN);
@@ -1481,7 +1496,7 @@ mod 不變的規則 {
     #[test]
     fn rule3_partials_are_thrown_away_first() {
         let engine = fake(script(vec![line(THEIRS, ZH, 0.5, What::Turns(9_000)), line(THEIRS, ZH, 1.0, What::Flood(50_000))]));
-        let r = run(&engine, 600.0);
+        let r = run(&engine, 60.0);
         eventually("flooded", PATIENCE, || engine.ears().iter().any(|e| e.speaker == Some(THEIRS) && e.to > 2.0));
         let got = r.stop();
         assert!(got.len() <= 10_000, "{} events were kept", got.len());
@@ -1499,7 +1514,7 @@ mod 不變的規則 {
             line(MINE, ZH, 0.6, What::Fail(Why::NoDevice)),
             line(THEIRS, ZH, 1.0, What::Finals(30_000)),
         ]));
-        let r = run(&engine, 600.0);
+        let r = run(&engine, 60.0);
         eventually("flooded", PATIENCE, || engine.ears().iter().any(|e| e.speaker == Some(THEIRS) && e.to > 2.0));
         let got = r.stop();
         assert!(got.len() <= 10_000, "{} events were kept", got.len());
@@ -1521,7 +1536,7 @@ mod 不變的規則 {
                 ],
                 ..Script::default()
             });
-            let r = run(&engine, 600.0);
+            let r = run(&engine, 60.0);
             eventually("the first words", PATIENCE, || engine.ears().iter().any(|e| e.speaker == Some(THEIRS) && e.to > 0.6));
             r.session.set_lang(EN);
             eventually("flooded", PATIENCE, || engine.opens() == 4 && engine.ears().iter().any(|e| e.speaker == Some(THEIRS) && e.to > 3.0));
@@ -1534,7 +1549,7 @@ mod 不變的規則 {
     #[test]
     fn rule3_dropping_with_events_nobody_took() {
         let engine = fake(script(vec![line(THEIRS, ZH, 0.5, What::Flood(50_000))]));
-        let r = run(&engine, 600.0);
+        let r = run(&engine, 60.0);
         eventually("flooded", PATIENCE, || engine.ears().iter().any(|e| e.speaker == Some(THEIRS) && e.to > 1.0));
         let t = Instant::now();
         drop(r);
@@ -1584,7 +1599,7 @@ mod 介面_Input_喇叭回音 {
             // Nothing more from them.
             said(MINE, ZH, 7.0, "只有我在說", 6.2, 6.9),
         ]));
-        let mut r = run(&engine, 600.0);
+        let mut r = run(&engine, 60.0);
         for (text, at_secs) in [("我插一句話", 1.0), ("我正在", 3.0), ("只有我在說", 7.0)] {
             // When the sound got there, by the Hearing's own count.
             eventually("sound", PATIENCE, || engine.ears().iter().any(|e| e.speaker == Some(MINE) && e.to >= at_secs));
