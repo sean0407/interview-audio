@@ -295,14 +295,16 @@ fn changing_the_language_leaves_nothing_of_what_waited() {
     }
 }
 
-/// Once that is written down, a change is as quick as any.
+/// Once that is written down, a change is as quick as any. The second sentence
+/// is after all that waited, even if the engine is ready seconds later than told.
 #[test]
 fn what_waited_holds_up_no_later_change() {
     let zh = Model { ready_after: Duration::from_millis(1500), ..Model::default() };
-    let lines = vec![mine(1.5, "一", 0.5, 1.4), Line { lang: Lang::EnUs, ..mine(1.5, "one", 0.5, 1.4) }];
+    let en = |at, text: &str, start, end| Line { lang: Lang::EnUs, ..mine(at, text, start, end) };
+    let lines = vec![mine(1.5, "一", 0.5, 1.4), mine(5.5, "二", 4.5, 5.4), en(1.5, "one", 0.5, 1.4), en(5.5, "two", 4.5, 5.4)];
     let (s, _) = begin_with(Odd::None, Script { zh, lines, ..Script::default() });
     let mut got = vec![];
-    wait(&s, &mut got, 20.0, |got| text(got, "一"));
+    wait(&s, &mut got, 20.0, |got| text(got, "二"));
     let t = Instant::now();
     s.set_lang(Lang::EnUs);
     wait(&s, &mut got, 20.0, |got| got.iter().any(|e| matches!(e, Event::Lang { speaker: Speaker::Mine, .. })));
