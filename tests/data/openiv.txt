@@ -1,0 +1,25 @@
+# By openiv.sh: when each line starts, in seconds, and what it says.
+openiv 0.4.1
+macos 26C62
+clip zh_plain a1e0b0d6d6a71c20dbda162c3e3d6e28eda5946748f75253c8479c8343aaa752
+0.00 你好 ，謝謝你今天過來請先用三分鐘介紹一下你自己還有你為什麼想要加入我們公司。
+clip zh_terms 3df02c31cfdbed9bbf5376e69c5c96c17227671169b4381a657b75bf4345d6fc
+0.00 你們的客服系統用的是 Zac架構 ，請問你怎麼評估 Retrevil的品質又怎麼處理大型語言模型的 holusonation？
+clip zh_pause 1d946d4212e10b790c236cef53b34a836d3facd08c15137919abb4d090dafb06
+0.00 我們先談上一份工作。你離開的原因是什麼 ？
+12.24 好 ，那我們換下一題。
+clip zh_long 628535e37678c3a43f17a9c352577eb5f05f488df42c1383b264f6156f7eea2e
+0.00 上一份工作我負責一個電商平台的推薦系統團隊一共有六個人剛開始的時候點擊率隻有 2%，而且每次更新模型都要花兩天我先把資料流程整理乾淨再把訓練時間縮短到三個小時後來我們做了線上實驗
+22.14 三個月之後點擊率提高到 5%這段經驗讓我學到先把基礎做好比一開始就用最復雜的模型更重要最後我也把整個流程寫成文件讓新來的同事可以在一個星期之內上手
+39.84 。
+clip en_plain 6f6f8d9ea9869e37e308b0f5b5333a9f6afda95d8680ac2c59cdfb88be31a531
+0.00 Thank you for coming in today.
+1.74 Could you walk me through a project you are proud of, and tell me what your own part in it was?
+clip en_terms 6e509e0721ea3ae67a29c4da52ae54a3673b0e2171a9c4c3cb2d514ebb81da38
+0.00 We deploy with Cubernates and Tarifform, and every pool request runs through a continuous integration pipeline.
+6.54 How would you reduce the latency of a poster SQL query that scans 10000000 rows?
+clip en_long cb8f67a4bba4762588d3539de5dffa3577fb0a2089a08dde284c2fc787dc960c
+0.00 In my last job, I was responsible for the payment service of an online store, when I joined, about 3% of all payments failed, and nobody knew why.
+8.94 I started by adding better logs, and within 2 weeks, we found that most of the failures came from a single timeout.
+15.48 We changed how the service retries, and the failure rate went down to less than half a percent.
+23.28 After that, I spent a few months on testing, because the team was afraid of making changes, by the end of the year we could release every day instead of once a month.
