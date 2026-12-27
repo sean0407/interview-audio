@@ -5,8 +5,11 @@ use std::ops::Range;
 #[derive(Debug, PartialEq)]
 pub struct Sentence<'a> {
     pub text: &'a str,
-    /// Which of the model's tokens it is made of.
+    /// Which of the model's tokens its words are made of. A mark may come long
+    /// after them.
     pub tokens: Range<usize>,
+    /// The first token after it.
+    pub next: usize,
     /// Doesn't change any more.
     pub settled: bool,
 }
@@ -49,7 +52,10 @@ pub fn cut<'a>(text: &'a str, tokens: &[String], settled: usize, over: bool) -> 
             // Half a character, if the model writes it in several tokens.
             let part = text[from..to].trim_matches(|c: char| c.is_whitespace() || c == '\u{fffd}');
             if part.contains(char::is_alphanumeric) {
-                said.push(Sentence { text: part, tokens: token..next, settled: done });
+                let word = |i: &usize| tokens[*i].contains(char::is_alphanumeric);
+                let first = (token..next).find(word).unwrap_or(token);
+                let last = (first..next).rfind(word).map_or(next, |i| i + 1);
+                said.push(Sentence { text: part, tokens: first..last, next, settled: done });
             }
             if done {
                 now = to;
@@ -66,10 +72,10 @@ const TOKEN: f64 = 0.2;
 /// From when to when a sentence is, in seconds: not before the one that ended
 /// at `after`, nor into the next, nor beyond what was `heard`. `times` are the
 /// starts of all tokens.
-pub fn span(tokens: &Range<usize>, times: &[f64], after: f64, heard: f64) -> (f64, f64) {
-    let start = times.get(tokens.start).or(times.last()).copied().unwrap_or(after).max(after).min(heard);
-    let last = times.iter().take(tokens.end).last().map_or(start, |t| t + TOKEN);
-    let next = times.get(tokens.end).copied().unwrap_or(heard);
+pub fn span(s: &Sentence, times: &[f64], after: f64, heard: f64) -> (f64, f64) {
+    let start = times.get(s.tokens.start).or(times.last()).copied().unwrap_or(after).max(after).min(heard);
+    let last = times.iter().take(s.tokens.end).last().map_or(start, |t| t + TOKEN);
+    let next = times.get(s.next).copied().unwrap_or(heard);
     (start, last.min(next).min(heard).max(start))
 }
 
@@ -81,12 +87,18 @@ mod tests {
         all.iter().map(|t| t.to_string()).collect()
     }
 
+    /// With one mark after its words, if there is one.
+    fn made(text: &str, tokens: Range<usize>, settled: bool) -> Sentence<'_> {
+        let words = tokens.end - text.ends_with(is_mark) as usize;
+        Sentence { text, tokens: tokens.start..words, next: tokens.end, settled }
+    }
+
     fn done(text: &str, tokens: Range<usize>) -> Sentence<'_> {
-        Sentence { text, tokens, settled: true }
+        made(text, tokens, true)
     }
 
     fn open(text: &str, tokens: Range<usize>) -> Sentence<'_> {
-        Sentence { text, tokens, settled: false }
+        made(text, tokens, false)
     }
 
     #[test]
@@ -139,12 +151,19 @@ mod tests {
     #[test]
     fn a_sentence_ends_before_the_next_begins() {
         let times = [1.0, 1.5, 1.6, 2.0];
-        assert_eq!(span(&(0..2), &times, 0.0, 9.0), (1.0, 1.6));
-        assert_eq!(span(&(2..4), &times, 1.6, 9.0), (1.6, 2.2));
+        let of = |tokens, times: &[f64], after, heard| span(&done("好", tokens), times, after, heard);
+        assert_eq!(of(0..2, &times, 0.0, 9.0), (1.0, 1.6));
+        assert_eq!(of(2..4, &times, 1.6, 9.0), (1.6, 2.2));
         // One that was cut in the middle of a word, with the next right after it.
-        assert_eq!(span(&(0..1), &[2.0], 2.25, 9.0), (2.25, 2.25));
+        assert_eq!(of(0..1, &[2.0], 2.25, 9.0), (2.25, 2.25));
         // Never beyond what was heard, and never backwards.
-        assert_eq!(span(&(2..4), &times, 1.6, 2.1), (1.6, 2.1));
-        assert_eq!(span(&(0..0), &[], 3.0, 9.0), (3.0, 3.0));
+        assert_eq!(of(2..4, &times, 1.6, 2.1), (1.6, 2.1));
+        assert_eq!(of(0..0, &[], 3.0, 9.0), (3.0, 3.0));
+    }
+
+    #[test]
+    fn a_mark_that_comes_after_a_pause_makes_it_no_longer() {
+        let (said, _) = cut("你好。", &tokens(&["你", "好", "。"]), 0, true);
+        assert_eq!(span(&said[0], &[1.0, 1.5, 3.0], 0.0, 9.0), (1.0, 1.7));
     }
 }

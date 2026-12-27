@@ -163,7 +163,7 @@ impl Talk {
         self.settled = settled;
         let mut said = vec![];
         for s in cuts {
-            let (start, end) = crate::sentences::span(&s.tokens, &times, self.until, heard);
+            let (start, end) = crate::sentences::span(&s, &times, self.until, heard);
             if s.settled {
                 self.until = end;
             }
