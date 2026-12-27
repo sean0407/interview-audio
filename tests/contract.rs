@@ -291,8 +291,8 @@ fn ready_before_any_sound(h: &mut dyn Hearing, load: Duration, gap: Duration) {
     }
 }
 
-/// `介面` `Hearing`: `Ready` needs no sound, push takes 10 seconds at once,
-/// push and poll don't wait, dropping returns at once, finish takes at most 4
+/// `介面` `Hearing`: `Ready` needs no sound, push takes 10 seconds at once and
+/// 2 minutes of them one after the other, push and poll don't wait, dropping returns at once, finish takes at most 4
 /// seconds, silence makes no words.
 fn hearing_contract(engine: Arc<dyn Engine>) {
     hearing_contract_with(engine, Duration::from_secs(11));
@@ -312,15 +312,21 @@ fn hearing_contract_with(engine: Arc<dyn Engine>, gap: Duration) {
         assert!(t.elapsed() < Duration::from_secs(1), "dropping took {:?}", t.elapsed());
 
         let mut h = engine.open(lang).expect("open");
+        ready_before_any_sound(&mut *h, engine.load_timeout(), gap);
+        for i in 0..12 {
+            let t = Instant::now();
+            h.push(&ten_seconds).unwrap_or_else(|e| panic!("2 minutes of backlog, piece {i}: {e}"));
+            assert!(t.elapsed() < Duration::from_secs(3), "push waited {:?}", t.elapsed());
+        }
+        drop(h);
+
+        let mut h = engine.open(lang).expect("open");
         let t = Instant::now();
         let mut heard = h.poll();
         assert!(t.elapsed() < Duration::from_secs(1), "poll waited");
         let t = Instant::now();
         for _ in 0..300 {
-            // It may say it can't keep up, but not make the caller wait.
-            if h.push(&[0.0; 4800]).is_err() {
-                break;
-            }
+            h.push(&[0.0; 4800]).expect("30 seconds in small pieces");
         }
         assert!(t.elapsed() < Duration::from_secs(3), "push waited {:?}", t.elapsed());
         heard.extend(h.poll());
@@ -329,6 +335,33 @@ fn hearing_contract_with(engine: Arc<dyn Engine>, gap: Duration) {
         assert!(t.elapsed() < Duration::from_secs(5), "finish took {:?}", t.elapsed());
         let words = heard.iter().find(|h| matches!(h, Heard::Final(t, _) if !t.trim().is_empty()));
         assert!(words.is_none(), "words out of silence: {words:?}");
+    }
+}
+
+/// Nothing of 2 minutes that come all at once is lost. `speech` is that long,
+/// with talk in every 10 seconds of it.
+#[track_caller]
+fn hearing_keeps_a_backlog(engine: Arc<dyn Engine>, lang: Lang, speech: &[f32]) {
+    let mut h = engine.open(lang).expect("open");
+    ready_before_any_sound(&mut *h, engine.load_timeout(), Duration::from_secs(11));
+    for piece in speech.chunks(480_000) {
+        h.push(piece).unwrap_or_else(|e| panic!("2 minutes of backlog: {e}"));
+    }
+    // A real engine takes a while to write it all down: until it has got to
+    // the end, or has said nothing for 5 seconds.
+    let (mut heard, mut last) = (vec![], Instant::now());
+    while !heard.iter().any(|h| matches!(h, Heard::Final(_, s) if s.end > 110.0)) && last.elapsed() < Duration::from_secs(5) {
+        let more = h.poll();
+        if !more.is_empty() {
+            (heard, last) = ([heard, more].concat(), Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    heard.extend(h.finish());
+    for block in 0..12 {
+        let (a, b) = (block as f64 * 10.0, (block + 1) as f64 * 10.0);
+        let any = heard.iter().any(|h| matches!(h, Heard::Final(t, s) if !t.trim().is_empty() && s.start < b && s.end > a));
+        assert!(any, "words lost: none from {a} to {b} seconds");
     }
 }
 
@@ -368,6 +401,8 @@ mod 介面 {
         SmallBites,
         SlowDrop,
         QuietDownload,
+        RefusesBacklog,
+        DropsBacklog,
     }
 
     struct Flawed(Arc<Fake>, Flaw);
@@ -378,6 +413,7 @@ mod 介面 {
         pushed: bool,
         opened: Instant,
         told: bool,
+        samples: usize,
     }
 
     impl Engine for Flawed {
@@ -386,7 +422,7 @@ mod 介面 {
         }
 
         fn open(&self, lang: Lang) -> interview_audio::Result<Box<dyn Hearing>> {
-            Ok(Box::new(FlawedEar { ear: self.0.open(lang)?, flaw: self.1, pushed: false, opened: Instant::now(), told: false }))
+            Ok(Box::new(FlawedEar { ear: self.0.open(lang)?, flaw: self.1, pushed: false, opened: Instant::now(), told: false, samples: 0 }))
         }
     }
 
@@ -395,6 +431,15 @@ mod 介面 {
             self.pushed = true;
             if self.flaw == Flaw::SmallBites && samples.len() > 96_000 {
                 return Err(std::io::Error::other("too much at once").into());
+            }
+            // More than a minute waiting: an error, or worse, none.
+            self.samples += samples.len();
+            if self.samples > 60 * 48_000 {
+                match self.flaw {
+                    Flaw::RefusesBacklog => return Err(std::io::Error::other("full").into()),
+                    Flaw::DropsBacklog => return Ok(()),
+                    _ => {}
+                }
             }
             self.ear.push(samples)
         }
@@ -439,6 +484,32 @@ mod 介面 {
     #[should_panic(expected = "10 seconds at once")]
     fn Hearing_the_check_pushes_10_seconds_at_once() {
         flawed(Flaw::SmallBites);
+    }
+
+    /// A sentence in every 10 seconds of the sound.
+    fn talk_of_2_minutes() -> Arc<Fake> {
+        let lines = (0..12).map(|i| {
+            let a = i as f64 * 10.0;
+            said(THEIRS, ZH, a + 9.0, &format!("{i}"), a + 1.0, a + 2.0)
+        });
+        fake(script(lines.collect()))
+    }
+
+    #[test]
+    fn Hearing_the_fake_engine_keeps_a_backlog() {
+        hearing_keeps_a_backlog(talk_of_2_minutes(), ZH, &voice(THEIRS, 120.0));
+    }
+
+    #[test]
+    #[should_panic(expected = "2 minutes of backlog")]
+    fn Hearing_the_check_wants_2_minutes_taken() {
+        flawed(Flaw::RefusesBacklog);
+    }
+
+    #[test]
+    #[should_panic(expected = "words lost")]
+    fn Hearing_the_check_notices_words_lost_from_a_backlog() {
+        hearing_keeps_a_backlog(Arc::new(Flawed(talk_of_2_minutes(), Flaw::DropsBacklog)), ZH, &voice(THEIRS, 120.0));
     }
 
     #[test]
@@ -698,7 +769,7 @@ mod 介面 {
             let mut r = run(&engine, 6.0);
             r.until_ready();
             r.session.set_lang(EN);
-            r.until("one change", |g| !changed(g).is_empty());
+            r.until("one change and one failure", |g| !changed(g).is_empty() && !failed(g).is_empty());
             r.until("both sides' words", |g| [THEIRS, MINE].iter().all(|s| !texts(g, *s).is_empty()));
             let got = r.stop();
             assert!(lost(&got).is_empty(), "{got:?}");
@@ -857,7 +928,7 @@ mod 介面 {
         r.until_ready();
         r.session.set_lang(EN);
         r.until_final("english");
-        assert!(both_in(&r.got, EN), "{:?}", r.got);
+        r.until("English on both sides", |g| both_in(g, EN));
         r.session.set_lang(ZH);
         r.until("Chinese again", |g| both_in(g, ZH));
         r.until_final("回來了");
@@ -1160,16 +1231,17 @@ mod 介面 {
             Model::default(),
             vec![
                 said(THEIRS, ZH, 1.5, "舊一", 0.4, 1.4),
-                line(THEIRS, ZH, 3.0, What::Fail(Why::NoDevice)),
-                said(THEIRS, EN, 5.0, "one", 0.4, 1.4),
-                said(THEIRS, EN, 6.0, "two", 5.0, 5.9),
+                // Well after the wish for English, however slow the computer.
+                line(THEIRS, ZH, 5.0, What::Fail(Why::NoDevice)),
+                said(THEIRS, EN, 7.0, "one", 0.4, 1.4),
+                said(THEIRS, EN, 8.0, "two", 7.0, 7.9),
             ],
         );
-        let mut r = run(&engine, 7.0);
+        let mut r = run(&engine, 9.0);
         r.until_final("舊一");
         r.session.set_lang(EN);
         r.until("Lang for them", |g| lang_of(g, THEIRS).is_some());
-        assert!(heard_to(&engine, EN, THEIRS) >= 4.95, "changed before it had caught up: {:?}", r.got);
+        assert!(heard_to(&engine, EN, THEIRS) >= 6.95, "changed before it had caught up: {:?}", r.got);
         r.until_final("two");
         let got = r.stop();
         assert_eq!(texts(&got, THEIRS), ["one", "two"], "{got:?}");
@@ -1182,15 +1254,15 @@ mod 介面 {
             Model::default(),
             vec![
                 said(THEIRS, ZH, 1.5, "舊一", 0.4, 1.4),
-                line(THEIRS, ZH, 3.0, What::Fail(Why::NoDevice)),
-                line(THEIRS, EN, 5.0, What::Fail(Why::NoDevice)),
+                line(THEIRS, ZH, 5.0, What::Fail(Why::NoDevice)),
+                line(THEIRS, EN, 7.0, What::Fail(Why::NoDevice)),
             ],
         );
-        let mut r = run(&engine, 7.0);
+        let mut r = run(&engine, 9.0);
         r.until_final("舊一");
         r.session.set_lang(EN);
         r.until("Lost", |g| !lost(g).is_empty());
-        assert!(heard_to(&engine, EN, THEIRS) >= 4.95, "lost while the new one still might work: {:?}", r.got);
+        assert!(heard_to(&engine, EN, THEIRS) >= 6.95, "lost while the new one still might work: {:?}", r.got);
         let got = r.stop();
         assert_eq!(lost(&got), [(THEIRS, Why::NoDevice)], "{got:?}");
         assert!(failed(&got).is_empty(), "`Lost` says it all: {got:?}");
@@ -1290,7 +1362,7 @@ mod 介面 {
             Model::default(),
             vec![
                 said(THEIRS, ZH, 3.1, "舊的", 0.4, 3.0),
-                line(THEIRS, ZH, 3.5, What::Fail(Why::NoDevice)),
+                line(THEIRS, ZH, 6.0, What::Fail(Why::NoDevice)),
                 said(THEIRS, EN, f64::INFINITY, "before", 0.4, 2.0),
                 said(THEIRS, EN, f64::INFINITY, "after", 2.8, 3.8),
             ],
@@ -1299,11 +1371,147 @@ mod 介面 {
         r.late = true;
         r.until_final("舊的");
         r.session.set_lang(EN);
-        eventually("the old one is gone", PATIENCE, || ear(&engine, ZH, THEIRS).is_some_and(|e| e.dropped) && heard_to(&engine, EN, THEIRS) > 4.0);
+        eventually("the old one is gone", PATIENCE, || ear(&engine, ZH, THEIRS).is_some_and(|e| e.dropped) && heard_to(&engine, EN, THEIRS) > 6.5);
         let got = r.stop();
         assert_eq!(texts(&got, THEIRS), ["舊的", "after"], "{got:?}");
         at(&got, "舊的", 0.4, 3.0);
         at(&got, "after", 3.0, 3.8);
+    }
+
+    /// The other side.s finals when the new language.s
+    /// sentence ends `over` seconds after the old one that stays.
+    fn same_sentence_ends_later(over: f64) -> Vec<String> {
+        let engine = languages(
+            Model::default(),
+            vec![
+                // 10 seconds before the change is in the middle of this one.
+                said(THEIRS, ZH, 4.5, "舊", 0.4, 4.0),
+                said(THEIRS, ZH, 6.5, "舊二", 4.2, 6.0),
+                said(THEIRS, EN, 11.5, "same", 1.5, 4.0 + over),
+                said(THEIRS, EN, 11.5, "two", 5.0, 6.2),
+            ],
+        );
+        let mut r = run(&engine, 14.0);
+        r.until_final("舊二");
+        eventually("11 seconds of sound", PATIENCE + PATIENCE, || heard_to(&engine, ZH, THEIRS) >= 11.0);
+        r.session.set_lang(EN);
+        r.until_final("two");
+        let got = r.stop();
+        let Event::Lang { from, .. } = got[lang_of(&got, THEIRS).unwrap()] else { unreachable!() };
+        assert!((from - 4.0).abs() < 0.1, "from {from}, not where the old sentence ends: {got:?}");
+        texts(&got, THEIRS)
+    }
+
+    #[test]
+    fn set_lang_does_not_say_a_sentence_twice_that_ends_a_little_later_in_the_new_one() {
+        assert_eq!(same_sentence_ends_later(0.3), ["舊", "two"]);
+    }
+
+    #[test]
+    fn set_lang_keeps_a_sentence_that_goes_on_well_past_the_old_one() {
+        assert_eq!(same_sentence_ends_later(0.8), ["舊", "same", "two"]);
+    }
+
+    // ---- set_lang while the first model has a backlog ----
+
+    /// The stand-in engine, but Chinese words come this long after it has them.
+    struct Lags(Arc<Fake>, Duration);
+
+    struct LagsEar(Box<dyn Hearing>, Option<Duration>, Vec<(Instant, Heard)>);
+
+    impl Engine for Lags {
+        fn open(&self, lang: Lang) -> interview_audio::Result<Box<dyn Hearing>> {
+            Ok(Box::new(LagsEar(self.0.open(lang)?, (lang == ZH).then_some(self.1), vec![])))
+        }
+    }
+
+    impl Hearing for LagsEar {
+        fn push(&mut self, samples: &[f32]) -> interview_audio::Result<()> {
+            self.0.push(samples)
+        }
+
+        fn poll(&mut self) -> Vec<Heard> {
+            let mut out = vec![];
+            for h in self.0.poll() {
+                match h {
+                    Heard::Final(..) | Heard::Partial(..) if self.1.is_some() => self.2.push((Instant::now(), h)),
+                    h => out.push(h),
+                }
+            }
+            while self.2.first().is_some_and(|(t, _)| Some(t.elapsed()) >= self.1) {
+                out.push(self.2.remove(0).1);
+            }
+            out
+        }
+
+        fn finish(self: Box<Self>) -> Vec<Heard> {
+            let mut out: Vec<_> = self.2.into_iter().map(|w| w.1).collect();
+            out.extend(self.0.finish());
+            out
+        }
+    }
+
+    /// The first model took so long that the opening words are more than 10
+    /// seconds old, and it writes them down slowly: they are not lost.
+    #[test]
+    fn set_lang_right_after_a_slow_load_keeps_the_opening_words() {
+        let engine = fake(Script {
+            zh: slow(10.5),
+            lines: vec![said(THEIRS, ZH, 1.0, "開場白", 0.3, 0.9), said(THEIRS, EN, 14.0, "new", 13.0, 13.9)],
+            ..Script::default()
+        });
+        let mut r = begin(samples(30.0, true), Arc::new(Lags(engine, Duration::from_millis(2500))));
+        r.until("Ready", |g| g.contains(&Event::Ready(THEIRS)));
+        r.session.set_lang(EN);
+        r.until("Lang for them", |g| lang_of(g, THEIRS).is_some());
+        r.until_final("new");
+        let got = r.stop();
+        assert_eq!(texts(&got, THEIRS), ["開場白", "new"], "{got:?}");
+        assert!(final_of(&got, "開場白") < lang_of(&got, THEIRS).unwrap(), "{got:?}");
+    }
+
+    /// Changes the language as soon as the first model, which took 3 seconds,
+    /// is ready; the events, and how long the change then took.
+    fn change_when_ready(lines: Vec<Line>, catch_up: Option<Duration>) -> (Vec<Event>, Duration) {
+        let engine = fake(Script { zh: slow(3.0), lines, catch_up_timeout: catch_up, ..Script::default() });
+        let mut r = run(&engine, 40.0);
+        r.late = true;
+        r.until("Ready", |g| g.contains(&Event::Ready(THEIRS)));
+        let t = Instant::now();
+        r.session.set_lang(EN);
+        r.until("Lang for them", |g| lang_of(g, THEIRS).is_some());
+        let took = t.elapsed();
+        (r.stop(), took)
+    }
+
+    /// Nothing was said: the old one is done after 4 quiet seconds.
+    #[test]
+    fn set_lang_after_a_load_does_not_wait_for_words_that_never_come() {
+        let (got, took) = change_when_ready(vec![], None);
+        assert!(took < Duration::from_secs(9), "after {took:?}: {got:?}");
+        assert!(lost(&got).is_empty() && failed(&got).is_empty(), "{got:?}");
+    }
+
+    /// Time is up before the old one is done: its `finish` gives the rest.
+    #[test]
+    fn set_lang_after_a_load_takes_the_rest_from_finish_when_time_is_up() {
+        let lines = vec![said(THEIRS, ZH, 1.0, "開場", 0.2, 0.9), said(THEIRS, ZH, f64::INFINITY, "剩下的", 1.5, 2.8)];
+        let (got, took) = change_when_ready(lines, Some(Duration::from_millis(1500)));
+        assert_eq!(texts(&got, THEIRS), ["開場", "剩下的"], "{got:?}");
+        assert!(final_of(&got, "剩下的") < lang_of(&got, THEIRS).unwrap(), "{got:?}");
+        assert!(took < Duration::from_secs(7), "after {took:?}");
+    }
+
+    /// The new language is there first: it hears it all.
+    #[test]
+    fn set_lang_before_ready_hears_from_the_start_when_the_new_one_is_first() {
+        let engine = fake(Script { zh: slow(3600.0), en: slow(11.0), lines: vec![said(THEIRS, EN, 1.0, "opening", 0.3, 0.9)], ..Script::default() });
+        let mut r = run(&engine, 30.0);
+        // Its words may be from before `from`.
+        r.late = true;
+        r.session.set_lang(EN);
+        r.until_final("opening");
+        at(&r.stop(), "opening", 0.3, 0.9);
     }
 
     // ---- loading ----
@@ -1374,23 +1582,28 @@ mod 介面 {
 
     // ---- a side that doesn't keep up ----
 
-    /// The microphone's Hearing, after it has said something, is busy in `push`
-    /// for longer than sound can queue up, but not for much longer.
+    /// The microphone's Hearing, after it has said something, is busy in one
+    /// `push` while more sound comes than can queue up (512 pieces of 20 ms).
+    /// The other side's Hearing tells how far the sound has got, so a slow
+    /// computer only takes longer.
     struct Busy(Arc<Fake>);
 
-    struct BusyEar(Box<dyn Hearing>, bool);
+    struct BusyEar(Box<dyn Hearing>, bool, Arc<Fake>);
 
     impl Engine for Busy {
         fn open(&self, lang: Lang) -> interview_audio::Result<Box<dyn Hearing>> {
-            Ok(Box::new(BusyEar(self.0.open(lang)?, false)))
+            Ok(Box::new(BusyEar(self.0.open(lang)?, false, self.0.clone())))
         }
     }
 
     impl Hearing for BusyEar {
         fn push(&mut self, samples: &[f32]) -> interview_audio::Result<()> {
             if std::mem::take(&mut self.1) {
-                // 512 pieces of 20 ms wait at most.
-                std::thread::sleep(Duration::from_millis(11_200));
+                let full = heard_to(&self.2, ZH, MINE) + samples.len() as f64 / 48_000.0 + 10.6;
+                let t = Instant::now();
+                while heard_to(&self.2, ZH, THEIRS) < full && t.elapsed() < Duration::from_secs(25) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
             self.0.push(samples)
         }
@@ -1749,7 +1962,10 @@ mod 不變的規則 {
             line(MINE, ZH, 1.5, What::Fail(Why::NoDevice)),
         ]));
         let r = run(&engine, 60.0);
-        eventually("listening goes on", PATIENCE, || engine.ears().iter().any(|e| e.speaker == Some(THEIRS) && e.to > 3.0));
+        eventually("listening goes on, and my side failed", PATIENCE, || {
+            let ears = engine.ears();
+            ears.iter().any(|e| e.speaker == Some(THEIRS) && e.to > 3.0) && ears.iter().any(|e| e.speaker == Some(MINE) && e.dropped)
+        });
         let t = Instant::now();
         r.session.set_lang(EN);
         r.session.set_lang(ZH);
@@ -1784,7 +2000,10 @@ mod 不變的規則 {
             line(THEIRS, ZH, 1.0, What::Finals(30_000)),
         ]));
         let r = run(&engine, 60.0);
-        eventually("flooded", PATIENCE, || engine.ears().iter().any(|e| e.speaker == Some(THEIRS) && e.to > 2.0));
+        eventually("flooded, and my side failed", PATIENCE, || {
+            let ears = engine.ears();
+            ears.iter().any(|e| e.speaker == Some(THEIRS) && e.to > 2.0) && ears.iter().any(|e| e.speaker == Some(MINE) && e.dropped)
+        });
         let got = r.stop();
         assert!(got.len() <= 10_000, "{} events were kept", got.len());
         assert_eq!(lost(&got), [(MINE, Why::NoDevice)]);
@@ -1808,7 +2027,11 @@ mod 不變的規則 {
             let r = run(&engine, 60.0);
             eventually("the first words", PATIENCE, || engine.ears().iter().any(|e| e.speaker == Some(THEIRS) && e.to > 0.6));
             r.session.set_lang(EN);
-            eventually("flooded", PATIENCE, || engine.opens() == 4 && engine.ears().iter().any(|e| e.speaker == Some(THEIRS) && e.to > 3.0));
+            eventually("flooded", PATIENCE, || {
+                let ears = engine.ears();
+                // One side has changed over: the other was refused at once.
+                engine.opens() == 4 && ears.iter().any(|e| e.speaker == Some(THEIRS) && e.to > 3.0) && ears.iter().any(|e| e.lang == ZH && e.dropped)
+            });
             let got = r.stop();
             assert!(got.len() <= 10_000, "{} events were kept", got.len());
             assert_eq!((changed(&got).len(), failed(&got).len()), (1, 1), "thrown away");
@@ -1840,7 +2063,7 @@ mod 介面_Input_喇叭回音 {
             // A little later and a little misheard.
             said(MINE, ZH, 3.5, "談談你怎麼處理模型的換覺", 1.2, 3.2),
             // The microphone's words are settled first.
-            said(MINE, ZH, 5.7, "那下一題請介紹成本優化。", 4.6, 5.6),
+            said(MINE, ZH, 5.85, "那下一題請介紹成本優化。", 4.6, 5.6),
             said(THEIRS, ZH, 6.0, "那下一題，請介紹成本優化", 4.5, 5.5),
             said(MINE, ZH, 7.0, "完", 6.6, 6.9),
         ]));
@@ -2119,6 +2342,32 @@ mod 介面_Input_喇叭回音 {
         let long = ("so how would you handle the retries in your payment service", "so how would you handle the retry in your payment service");
         pairs(6.3, &[("have you used Kubernetes", "Kubernetes"), long, ("那下一題請介紹成本優化", "那下一題請介召成本優化")], &mut lines);
         assert_eq!(mine_of(lines, 11.0), ["I have used", "I do not agree", "We cannot do it", "Are you ready", "完"]);
+    }
+
+    /// Once an echo was found, a small word more or less is how it was heard.
+    /// A "not", or a word that says something, is the person's own.
+    #[test]
+    fn a_small_word_more_or_less_is_still_an_echo() {
+        let echo = "請談談你怎麼處理模型的幻覺";
+        let with = "how would you handle the retries in our payment service";
+        let without = "how would you handle retries in our payment service";
+        let ship = "we can ship the new model to them this week";
+        let turns = [
+            (echo, echo),
+            (echo, "請談談你怎麼處理模型幻覺"),
+            ("請談談你怎麼處理模型幻覺", echo),
+            (without, with),
+            (with, without),
+            ("我們已經把這個模型上線給客戶", "我們已經把這個模型上線給客戶了"),
+            ("我們下週會把模型上線給客戶", "我們下週不會把模型上線給客戶"),
+            (echo, "請談談你怎麼處理模型的偏見幻覺"),
+            (ship, "we can not ship the new model to them this week"),
+            (ship, "we can ship the new pricing model to them this week"),
+        ];
+        let mut lines = vec![];
+        pairs(0.3, &turns, &mut lines);
+        let own: Vec<_> = turns[6..].iter().map(|t| t.1).chain(["完"]).collect();
+        assert_eq!(mine_of(lines, 14.0), own);
     }
 
     /// The loudspeakers found by their sound alone, with no sentence to tell.
