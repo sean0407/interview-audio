@@ -1,0 +1,32 @@
+# What a Windows computer in the cloud says about its sound devices: it has
+# none, most likely. The rest is in test.yml, and by hand on a real computer:
+# docs/windows-capture.md. No secrets.
+name: Windows capture
+on:
+  workflow_dispatch:
+  push:
+    branches: [swarm/W3-capture]
+permissions:
+  contents: read
+concurrency:
+  group: windows-capture-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
+      - run: cargo test --locked --lib -- win:: access_tests --nocapture --test-threads=1
+      - run: cargo run --locked --example listen
+      - name: Without a device it says so
+        run: |
+          if cargo run --locked --example listen -- call 5 > said.txt 2>&1; then echo "there is a device here"; else echo "it didn't start"; fi
+          cat said.txt
+          if grep -q panicked said.txt; then exit 1; fi

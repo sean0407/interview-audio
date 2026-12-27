@@ -489,5 +489,9 @@ fn devices() -> Result<Arc<dyn Devices>> {
     if !cfg!(test) {
         return Ok(Arc::new(crate::mac::Mac));
     }
+    #[cfg(windows)]
+    if !cfg!(test) {
+        return Ok(Arc::new(crate::win::Windows::default()));
+    }
     bail!("listening to this computer's sound or microphone is not available here")
 }

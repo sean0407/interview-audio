@@ -87,7 +87,7 @@ pub fn ask(device: Device) -> Access;                // 會跳出系統視窗，
 pub struct Microphone { pub id: String, pub name: String, pub is_default: bool }
 pub fn microphones() -> Vec<Microphone>;             // 不需要權限，也不開啟收音
 ```
-  Windows 還沒做之前，`access` 回 `Denied`、`microphones` 回空的、`engine::apple` 不存在；其他都能編譯。
+  Windows 收電腦聲音不需權限，`access(SystemSound)` 回 `Granted`。Windows 沒有 `engine::apple`；其他都能編譯。
 
 ## 範圍
 `src/lib.rs`、`src/fake.rs`、`tests/contract.rs`、設定檔只由總控改；其餘屬於 `audio`。
