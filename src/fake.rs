@@ -43,6 +43,8 @@ pub struct Model {
     pub broken: Option<Why>,
     /// Which calls of `open` for this language fail, counting from 0.
     pub refuses: Vec<usize>,
+    /// How long `open` takes, whether it then fails or not.
+    pub open_takes: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -165,9 +167,12 @@ impl Engine for Fake {
         let mut state = lock(&self.state);
         let nth = state.opens[lang as usize];
         state.opens[lang as usize] += 1;
+        drop(state);
+        std::thread::sleep(model.open_takes);
         if model.refuses.contains(&nth) {
             anyhow::bail!("open refused");
         }
+        let mut state = lock(&self.state);
         let id = state.ears.len();
         state.ears.push(Ear { lang, speaker: None, from: 0.0, to: 0.0, samples: 0, altered: false, finished: false, dropped: false });
         drop(state);

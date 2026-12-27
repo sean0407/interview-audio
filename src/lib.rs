@@ -48,7 +48,9 @@ pub enum Event {
     /// Does not change any more; in order of time for each speaker.
     Final { speaker: Speaker, text: String, span: Span },
     /// This side has changed to the new language. Its earlier text that starts
-    /// at `from` or later is void, and comes again in the new one.
+    /// at `from` or later is void, and comes again in the new one. Asking for
+    /// the language it is in is answered at once with `from` as now, and makes
+    /// nothing void.
     Lang { speaker: Speaker, lang: Lang, from: f64 },
     /// This side could not change to `lang`, and goes on as it was. After
     /// `set_lang` each side gets this or `Lang`, unless a later `set_lang`

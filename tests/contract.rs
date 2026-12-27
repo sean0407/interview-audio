@@ -102,8 +102,9 @@ impl Run {
 
 /// `Stopped` once and last; after `Lost` nothing more from that side; what is
 /// left of each side's finals is in order; a change of language cuts no
-/// sentence, and the new words come from there on; an empty `Partial` only
-/// clears one that was sent.
+/// sentence, and the new words come from there on (a `Lang` for the language
+/// the side is in already changes nothing); an empty `Partial` only clears one
+/// that was sent. Every session here starts in Chinese.
 #[track_caller]
 fn ends_well(got: &[Event]) {
     let stops = got.iter().filter(|e| **e == Event::Stopped).count();
@@ -114,12 +115,16 @@ fn ends_well(got: &[Event]) {
         assert!(after.is_none(), "after Lost({speaker:?}) came {after:?}");
     }
     for (i, e) in got.iter().enumerate() {
-        let Event::Lang { speaker, from, .. } = e else { continue };
+        let Event::Lang { speaker, lang, from } = e else { continue };
         assert!(*from >= 0.0, "{e:?}");
+        let was = changed(&got[..i]).iter().rfind(|c| c.0 == *speaker).map_or(ZH, |c| c.1);
+        if *lang == was {
+            continue;
+        }
         for f in all_finals(&got[..i]).iter().filter(|f| f.0 == *speaker) {
             assert!(!(f.2.start + 0.02 < *from && *from < f.2.end - 0.02), "{e:?} cuts {f:?}");
         }
-        let next = got[i + 1..].iter().position(|e| matches!(e, Event::Lang { speaker: s, .. } if s == speaker));
+        let next = got[i + 1..].iter().position(|e| matches!(e, Event::Lang { speaker: s, lang: l, .. } if s == speaker && l != lang));
         let until = next.map_or(got.len(), |n| i + 1 + n);
         for f in all_finals(&got[i + 1..until]).iter().filter(|f| f.0 == *speaker) {
             assert!(f.2.start >= from - 0.02, "after {e:?} came {f:?}");
@@ -299,7 +304,6 @@ fn session_contract(engine: Arc<dyn Engine>) {
     }
 }
 
-#[allow(non_snake_case)]
 mod 介面 {
     use super::*;
 
@@ -313,25 +317,14 @@ mod 介面 {
         session_contract(fake(Script::default()));
     }
 
-    #[test]
-    fn Event_blank_words_are_not_sent_on() {
-        let engine = fake(script(vec![
-            said(THEIRS, ZH, 0.5, "", 0.1, 0.4),
-            said(MINE, ZH, 0.7, "  \n", 0.5, 0.6),
-            said(THEIRS, ZH, 1.0, "完", 0.8, 0.9),
-            said(MINE, ZH, 1.0, "好", 0.8, 0.9),
-        ]));
-        let mut r = run(&engine, 2.0);
-        r.until_final("完");
-        r.until_final("好");
-        let got = r.stop();
-        assert!(finals(&got).iter().all(|f| !f.1.trim().is_empty()), "{got:?}");
-    }
-
-    /// A `Partial` that was sent and ends in a blank is cleared.
+    /// Blank words are not sent on; a `Partial` that was sent and ends in one is
+    /// cleared.
     #[test]
     fn Event_a_blank_final_clears_the_partial() {
         let engine = fake(script(vec![
+            // Nothing to clear yet.
+            said(THEIRS, ZH, 0.4, "", 0.1, 0.2),
+            said(MINE, ZH, 0.4, "  \n", 0.1, 0.2),
             saying(THEIRS, ZH, 0.8, "嗯那個", 0.3, 0.7),
             said(THEIRS, ZH, 1.5, "  ", 0.3, 1.4),
             saying(MINE, ZH, 0.8, "呃", 0.3, 0.7),
@@ -393,7 +386,6 @@ mod 介面 {
         r.until_final("甲19");
         r.until_final("乙19");
         let got = r.stop();
-        in_order(&finals(&got));
         for (side, c) in [(THEIRS, "甲"), (MINE, "乙")] {
             assert_eq!(texts(&got, side), (0..20).map(|i| format!("{c}{i}")).collect::<Vec<_>>());
         }
@@ -410,15 +402,7 @@ mod 介面 {
         let mut r = run(&engine, 3.0);
         r.until_final("謝謝");
         let got = r.stop();
-        let words: Vec<(bool, &str)> = got
-            .iter()
-            .filter_map(|e| match e {
-                Event::Partial { speaker: Speaker::Theirs, text, .. } => Some((false, text.as_str())),
-                Event::Final { speaker: Speaker::Theirs, text, .. } => Some((true, text.as_str())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(words, [(false, "請"), (false, "請自我"), (true, "請自我介紹"), (true, "謝謝")]);
+        assert_eq!(words(&got, THEIRS), [(false, "請"), (false, "請自我"), (true, "請自我介紹"), (true, "謝謝")]);
     }
 
     #[test]
@@ -601,6 +585,11 @@ mod 介面 {
         stays(Model { refuses: (0..100).collect(), ..Model::default() }, vec![]);
     }
 
+    #[test]
+    fn set_lang_without_a_model_leaves_the_old_one() {
+        stays(Model { ready_after: Duration::from_millis(500), broken: Some(Why::NoModel), ..Model::default() }, vec![]);
+    }
+
     /// The new one opens and is ready, but can't take the sound to hear again.
     #[test]
     fn set_lang_that_cannot_hear_again_leaves_the_old_one() {
@@ -615,12 +604,16 @@ mod 介面 {
         r.until_ready();
         r.session.set_lang(EN);
         r.until("LangFailed on both sides", |g| failed(g).len() >= 2);
+        // The one in use is answered too.
+        r.session.set_lang(ZH);
+        r.until("Chinese on both sides", |g| both_in(g, ZH));
+        assert_eq!(engine.opens(), 4, "nothing to open for the language in use");
         r.session.set_lang(EN);
         r.until("English on both sides", |g| both_in(g, EN));
         r.until_final("their English");
         r.until_final("my English");
         let got = r.stop();
-        assert_eq!((failed(&got).len(), changed(&got).len()), (2, 2), "{got:?}");
+        assert_eq!((failed(&got).len(), changed(&got).len()), (2, 4), "{got:?}");
     }
 
     /// Asked for while the first model is still loading: an answer all the same.
@@ -665,22 +658,18 @@ mod 介面 {
     }
 
     #[test]
-    fn set_lang_without_a_model_leaves_the_old_one() {
-        stays(Model { ready_after: Duration::from_millis(500), broken: Some(Why::NoModel), ..Model::default() }, vec![]);
-    }
-
-    #[test]
-    fn set_lang_back_before_ready_changes_nothing() {
+    fn set_lang_back_before_ready_is_answered_at_once() {
         let engine = languages(slow(1.0), vec![said(THEIRS, EN, 0.5, "en", 0.1, 0.4), said(THEIRS, ZH, 3.0, "中", 2.0, 2.9)]);
         let mut r = run(&engine, 5.0);
         r.until_ready();
         r.session.set_lang(EN);
         eventually("English opened", PATIENCE, || engine.opens() > 2);
-        r.session.set_lang(ZH);
+        answered_at_once(&mut r, &engine, ZH);
         r.until_final("中");
         let got = r.stop();
-        assert!(changed(&got).iter().all(|c| c.1 == ZH), "{got:?}");
+        assert_eq!((changed(&got).len(), both_in(&got, ZH), failed(&got).len()), (2, true, 0), "{got:?}");
         assert_eq!(texts(&got, THEIRS), ["中"]);
+        assert_eq!(engine.opens(), 4, "the one in use was opened again");
         all_closed(&engine, Duration::from_secs(5));
     }
 
@@ -699,7 +688,9 @@ mod 介面 {
         r.until("English on both sides", |g| both_in(g, EN));
         r.until_final("last");
         let got = r.stop();
-        assert!(both_in(&got, EN), "{got:?}");
+        assert!(both_in(&got, EN) && failed(&got).is_empty(), "{got:?}");
+        let english = changed(&got).iter().filter(|c| c.1 == EN).count();
+        assert_eq!(english, 2, "one a side, none for those replaced: {got:?}");
         assert_eq!(texts(&got, THEIRS), ["last"]);
         all_closed(&engine, Duration::from_secs(5));
     }
@@ -725,16 +716,117 @@ mod 介面 {
         assert_eq!(texts(&got, THEIRS), ["中文版", "回來了"], "{got:?}");
     }
 
+    /// Asks for `lang`, which both sides are in: a `Lang` each, at once, with
+    /// `from` as the time it is now.
+    #[track_caller]
+    fn answered_at_once(r: &mut Run, engine: &Fake, lang: Lang) {
+        let now = || {
+            let ears = engine.ears();
+            [THEIRS, MINE].map(|s| ears.iter().filter(|e| e.speaker == Some(s)).map(|e| e.to).fold(0.0, f64::max))
+        };
+        let had = r.got.len();
+        let before = now();
+        let t = Instant::now();
+        r.session.set_lang(lang);
+        r.until("an answer on both sides", |g| changed(&g[had..]).len() >= 2);
+        assert!(t.elapsed() < Duration::from_millis(1500), "answered after {:?}", t.elapsed());
+        let after = now();
+        for (side, i) in [(THEIRS, 0), (MINE, 1)] {
+            let from = r.got[had..]
+                .iter()
+                .find_map(|e| match e {
+                    Event::Lang { speaker, lang: l, from } if *speaker == side && *l == lang => Some(*from),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no Lang for {side:?}: {:?}", r.got));
+            assert!(from >= before[i] - 0.3 && from <= after[i] + 0.3, "from {from}, asked between {} and {}", before[i], after[i]);
+        }
+    }
+
+    /// Nothing is opened again or made void, not even what is being said.
     #[test]
-    fn set_lang_to_the_same_language_does_nothing() {
-        let engine = languages(Model::default(), vec![said(THEIRS, ZH, 0.8, "一次", 0.2, 0.7), said(THEIRS, ZH, 2.5, "完", 2.0, 2.4)]);
-        let mut r = run(&engine, 3.0);
-        r.until_final("一次");
-        r.session.set_lang(ZH);
-        r.until_final("完");
+    fn set_lang_to_the_language_in_use_is_answered_at_once() {
+        let engine = languages(
+            Model::default(),
+            vec![
+                said(THEIRS, ZH, 0.8, "早的", 0.2, 0.4),
+                saying(THEIRS, ZH, 1.5, "進行中", 0.5, 1.4),
+                said(THEIRS, ZH, 4.0, "進行中的一句", 0.5, 3.9),
+                said(MINE, ZH, 4.0, "我也在說", 1.0, 3.8),
+                said(THEIRS, EN, 6.0, "English", 5.0, 5.9),
+            ],
+        );
+        let mut r = run(&engine, 9.0);
+        r.until("being said", |g| words(g, THEIRS).contains(&(false, "進行中")));
+        answered_at_once(&mut r, &engine, ZH);
+        r.until_final("進行中的一句");
+        r.until_final("我也在說");
+        assert_eq!(engine.opens(), 2);
+        assert_eq!(words(&r.got, THEIRS), [(true, "早的"), (false, "進行中"), (true, "進行中的一句")]);
+        r.session.set_lang(EN);
+        r.until("English on both sides", |g| both_in(g, EN));
+        r.until_final("English");
+        // The same after a change.
+        answered_at_once(&mut r, &engine, EN);
+        assert_eq!(engine.opens(), 4);
         let got = r.stop();
-        assert!(changed(&got).is_empty(), "{got:?}");
-        assert_eq!(texts(&got, THEIRS), ["一次", "完"]);
+        assert_eq!((changed(&got).len(), failed(&got).len()), (6, 0), "{got:?}");
+    }
+
+    #[test]
+    fn set_lang_to_the_language_in_use_does_not_wait_for_the_model() {
+        let engine = fake(Script { zh: slow(3.0), ..Script::default() });
+        let mut r = run(&engine, 600.0);
+        answered_at_once(&mut r, &engine, ZH);
+        assert!(!r.got.iter().any(|e| matches!(e, Event::Ready(_))), "{:?}", r.got);
+        r.until_ready();
+        assert_eq!(engine.opens(), 2);
+        r.stop();
+    }
+
+    /// Asked again before it is done: one answer a side, for the last time.
+    #[test]
+    fn set_lang_replaced_by_the_same_wish_is_answered_once() {
+        for works in [true, false] {
+            let en = Model { broken: (!works).then_some(Why::NoModel), ..slow(1.0) };
+            // In whichever language the side ends up.
+            let engine = languages(en, vec![said(THEIRS, ZH, 4.0, "完", 3.0, 3.9), said(THEIRS, EN, 4.0, "完", 3.0, 3.9)]);
+            let mut r = run(&engine, 6.0);
+            r.until_ready();
+            r.session.set_lang(EN);
+            eventually("English opened", PATIENCE, || engine.opens() > 2);
+            r.session.set_lang(EN);
+            r.session.set_lang(EN);
+            r.until("an answer on both sides", |g| changed(g).len() + failed(g).len() >= 2);
+            // Past when any other answer would have come.
+            r.until_final("完");
+            let got = r.stop();
+            assert_eq!(changed(&got).len() + failed(&got).len(), 2, "{got:?}");
+        }
+    }
+
+    /// A change that was given up before it failed or worked says nothing:
+    /// while it is opening, or while its model loads.
+    #[test]
+    fn set_lang_that_was_replaced_is_not_answered() {
+        let slow_to_open = Model { open_takes: Duration::from_secs(1), ..Model::default() };
+        let cases = [
+            slow(1.0),
+            Model { broken: Some(Why::NoModel), ..slow(1.0) },
+            slow_to_open.clone(),
+            Model { refuses: vec![0, 1], ..slow_to_open },
+        ];
+        for en in cases {
+            let engine = languages(en, vec![said(THEIRS, ZH, 3.0, "完", 2.0, 2.9)]);
+            let mut r = run(&engine, 6.0);
+            r.until_ready();
+            r.session.set_lang(EN);
+            eventually("English being opened", PATIENCE, || engine.opens() > 2);
+            r.session.set_lang(ZH);
+            r.until_final("完");
+            let got = r.stop();
+            assert!(changed(&got).iter().all(|c| c.1 == ZH) && failed(&got).is_empty(), "{got:?}");
+        }
     }
 
     // ---- stop ----
@@ -777,7 +869,6 @@ mod 介面 {
     }
 }
 
-#[allow(non_snake_case)]
 mod 不變的規則 {
     use super::*;
 
@@ -1071,7 +1162,6 @@ mod 不變的規則 {
 }
 
 /// `Input::Call`: 過濾喇叭回音. `Samples` has the same two sides.
-#[allow(non_snake_case)]
 mod 介面_Input_喇叭回音 {
     use super::*;
 
@@ -1205,7 +1295,6 @@ mod 介面_Input_喇叭回音 {
 }
 
 /// Mac 特有的 API 只能出現在 `src/mac/`.
-#[allow(non_snake_case)]
 mod 介面_跨平台 {
     /// Names that only build on a Mac (or not on Windows).
     const IN_CODE: &[&str] = &[
