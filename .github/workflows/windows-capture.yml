@@ -23,7 +23,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
-      - run: cargo test --locked --lib -- win:: access_tests --nocapture --test-threads=1
+      - run: 'cargo test --locked --lib -- win:: access_tests --nocapture --test-threads=1'
       - run: cargo run --locked --example listen
       - name: Without a device it says so
         run: |
