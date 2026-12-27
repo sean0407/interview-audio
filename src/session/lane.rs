@@ -1,5 +1,5 @@
 //! One side: its sound goes to the engine, the words come back on the shared
-//! timeline, and another language takes over when it is ready.
+//! timeline, and another language takes over once it has caught up.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -14,6 +14,8 @@ use crate::{Engine, Event, Heard, Hearing, Lang, Result, Span, Speaker, Why};
 /// Seconds that are heard again in a new language, and that wait for the first
 /// one to be ready.
 const AGAIN: f64 = 10.0;
+/// A new language has caught up if it is this close to the end of the old text.
+const CLOSE_TO: f64 = 0.5;
 /// How long the microphone's words wait for what the loudspeakers said.
 const WAIT: Duration = Duration::from_secs(1);
 /// And how many of them at most.
@@ -45,22 +47,86 @@ impl Recent {
     }
 }
 
-/// An engine that isn't ready yet.
+/// A `Hearing` whose panics are failures like any other.
+struct Ear(Box<dyn Hearing>);
+
+fn crashed() -> Why {
+    Why::Failed("the transcriber crashed".into())
+}
+
+fn failed(e: anyhow::Error) -> Why {
+    Why::Failed(format!("{e:#}"))
+}
+
+impl Ear {
+    fn push(&mut self, samples: &[f32]) -> Result<(), Why> {
+        catch_unwind(AssertUnwindSafe(|| self.0.push(samples).map_err(failed))).unwrap_or_else(|_| Err(crashed()))
+    }
+
+    fn poll(&mut self) -> Vec<Heard> {
+        catch_unwind(AssertUnwindSafe(|| self.0.poll())).unwrap_or_else(|_| vec![Heard::Failed(crashed())])
+    }
+
+    /// By itself, as it may take long. Disconnected if it crashes.
+    fn finish(self) -> Receiver<Vec<Heard>> {
+        let (tx, last) = channel();
+        let _ = spawn("finishing", move || {
+            let _ = tx.send(self.0.finish());
+        });
+        last
+    }
+}
+
+/// An engine that is to take over.
 struct Coming {
     lang: Lang,
     stage: Stage,
+    /// When it was asked to open, or last said that it is downloading.
+    alive: Instant,
 }
 
 enum Stage {
     Opening(Receiver<Result<Box<dyn Hearing>>>),
-    Loading(Box<dyn Hearing>),
+    Loading(Ear),
+    CatchingUp(Ear, Trial),
+    Broken(Why),
 }
 
-/// How it goes with one.
-enum Step {
-    Waits(Coming),
-    Ready(Box<dyn Hearing>),
-    Failed(Why),
+/// What a new language makes of the last seconds, while the old one goes on.
+struct Trial {
+    /// Where its sound begins, and from where on its words may count.
+    base: f64,
+    from: f64,
+    since: Instant,
+    /// How far its words got.
+    heard: Option<f64>,
+    /// Its words, and when they came. Of the partials only the last.
+    words: Vec<(Instant, Words)>,
+}
+
+/// Where a new language takes over.
+enum Over {
+    /// The old words from there on are void.
+    From(f64),
+    /// All of the old words stay.
+    Now,
+}
+
+impl Trial {
+    fn hear(&mut self, settled: bool, text: &str, span: Span) {
+        let words = Words::new(settled, text, self.base, span);
+        if words.text.is_empty() && !settled {
+            return;
+        }
+        while self.words.last().is_some_and(|(_, w)| !w.settled) {
+            self.words.pop();
+        }
+        if words.text.is_empty() {
+            return;
+        }
+        self.heard = Some(self.heard.map_or(words.span.end, |h| h.max(words.span.end)));
+        self.words.push((Instant::now(), words));
+    }
 }
 
 pub(super) struct Lane {
@@ -78,28 +144,30 @@ pub(super) struct Lane {
     target: Lang,
     /// The last wish that was seen.
     asked: u64,
-    /// None until one is ready; its first sample is at `base` seconds.
-    now: Option<Box<dyn Hearing>>,
+    /// None until one is ready, or if it broke; its first sample is at `base`
+    /// seconds, and its words count from `from` on.
+    now: Option<Ear>,
     base: f64,
-    /// The one for `lang` until then, or why there is none.
+    from: f64,
+    /// `Ready` was said.
+    ready: bool,
+    /// The one for `lang` until the first is ready.
     first: Option<Coming>,
+    /// Why there is none for `lang`. Another language may still work.
     broken: Option<Why>,
     /// The one for another language.
     next: Option<Coming>,
 
     recent: Recent,
-    /// The settled sentences of the last seconds. The next words are not
-    /// before `floor`.
+    /// The settled sentences of the last seconds, and what isn't settled. The
+    /// next words are not before `floor`.
     said: VecDeque<Span>,
+    partial: Option<Words>,
     floor: f64,
     /// The microphone's words that may be an echo, and since when.
     held: VecDeque<(Instant, Words)>,
     /// The caller has a partial that nothing has replaced yet.
     shown: bool,
-}
-
-fn failed(e: anyhow::Error) -> Why {
-    Why::Failed(format!("{e:#}"))
 }
 
 impl Lane {
@@ -116,21 +184,24 @@ impl Lane {
             asked: 0,
             now: None,
             base: 0.0,
+            from: 0.0,
+            ready: false,
             first: None,
             broken: None,
             next: None,
             recent: Recent::default(),
             said: VecDeque::new(),
+            partial: None,
             floor: 0.0,
             held: VecDeque::new(),
             shown: false,
         }
     }
 
-    /// Until the sound ends or the engine fails, even by a panic.
+    /// Until the sound ends or no engine is left.
     pub fn live(mut self) {
         let end = catch_unwind(AssertUnwindSafe(|| self.run()));
-        if let Err(why) = end.unwrap_or_else(|_| Err(Why::Failed("the transcriber crashed".into()))) {
+        if let Err(why) = end.unwrap_or_else(|_| Err(crashed())) {
             self.release(true);
             if let Some(opened) = self.opened.take() {
                 let _ = opened.send(Err(format!("{why:?}")));
@@ -145,13 +216,14 @@ impl Lane {
     fn run(&mut self) -> Result<(), Why> {
         self.first = Some(self.open(self.lang));
         loop {
-            let more = self.take_sound()?;
-            if self.unwanted() {
+            let more = self.take_sound();
+            if self.shared.ending.get().is_some_and(|e| !e.1) {
+                // Dropped: nobody waits for the last words.
                 return Ok(());
             }
             if let Some(now) = &mut self.now {
                 let heard = now.poll();
-                self.hear(heard)?;
+                self.hear(heard);
             }
             if !more {
                 return self.finish();
@@ -161,25 +233,21 @@ impl Lane {
         }
     }
 
-    /// Dropped: nobody waits for the last words.
-    fn unwanted(&self) -> bool {
-        self.shared.ending.get().is_some_and(|e| !e.1)
-    }
-
     fn secs(&self) -> f64 {
         self.recent.total as f64 / RATE
     }
 
     /// What has come, or a moment's wait; false once the sound is over.
-    fn take_sound(&mut self) -> Result<bool, Why> {
-        if self.patient && self.now.is_none() && self.shared.ending.get().is_none() {
+    fn take_sound(&mut self) -> bool {
+        let catching_up = matches!(self.next, Some(Coming { stage: Stage::CatchingUp(..), .. }));
+        if self.patient && self.now.is_none() && !catching_up && self.shared.ending.get().is_none() {
             sleep(TICK);
-            return Ok(true);
+            return true;
         }
         let first = match self.sound.recv_timeout(TICK) {
             Ok(s) => s,
-            Err(RecvTimeoutError::Timeout) => return Ok(true),
-            Err(RecvTimeoutError::Disconnected) => return Ok(false),
+            Err(RecvTimeoutError::Timeout) => return true,
+            Err(RecvTimeoutError::Disconnected) => return false,
         };
         let all: Vec<_> = std::iter::once(first).chain(self.sound.try_iter().take(QUEUE)).collect();
         for s in all {
@@ -188,36 +256,50 @@ impl Lane {
                 lock(&self.shared.theirs).sound(&s, self.secs());
             }
             if let Some(now) = &mut self.now
-                && let Err(e) = now.push(&s)
+                && let Err(why) = now.push(&s)
             {
                 // What it understood until then still counts.
                 let heard = now.poll();
-                self.hear(heard)?;
-                return Err(failed(e));
+                self.hear(heard);
+                self.breaks(why);
+            }
+            if let Some(next) = &mut self.next
+                && let Stage::CatchingUp(ear, _) = &mut next.stage
+                && let Err(why) = ear.push(&s)
+            {
+                next.stage = Stage::Broken(why);
             }
         }
-        Ok(true)
+        true
     }
 
-    fn hear(&mut self, heard: Vec<Heard>) -> Result<(), Why> {
+    /// The first reason counts. Whether the side is lost shows in `change`.
+    fn breaks(&mut self, why: Why) {
+        self.now = None;
+        self.broken.get_or_insert(why);
+    }
+
+    fn hear(&mut self, heard: Vec<Heard>) {
         for h in heard {
             match h {
                 Heard::Downloading => self.shared.out.send(Event::Downloading),
-                Heard::Ready => self.shared.out.send(Event::Ready(self.speaker)),
-                Heard::Partial(text, span) => self.words(false, &text, span),
-                Heard::Final(text, span) => self.words(true, &text, span),
-                Heard::Failed(why) => return Err(why),
+                // It was, before it got here.
+                Heard::Ready => {}
+                Heard::Partial(text, span) => self.words(Instant::now(), Words::new(false, &text, self.base, span)),
+                Heard::Final(text, span) => self.words(Instant::now(), Words::new(true, &text, self.base, span)),
+                Heard::Failed(why) => return self.breaks(why),
             }
         }
-        Ok(())
     }
 
-    fn words(&mut self, settled: bool, text: &str, span: Span) {
-        let text = text.trim();
-        if text.is_empty() {
-            if !settled {
-                return;
-            }
+    fn words(&mut self, at: Instant, mut words: Words) {
+        let Span { start, end } = words.span;
+        // The language before has these already, give or take a moment.
+        let had = start < self.from - 0.05 && end <= self.from + 0.3;
+        if had || (words.text.is_empty() && !words.settled) {
+            return;
+        }
+        if words.text.is_empty() {
             // It came to nothing: its partials that still wait go too.
             while self.held.back().is_some_and(|(_, w)| !w.settled) {
                 self.held.pop_back();
@@ -225,18 +307,19 @@ impl Lane {
         }
         // Whatever the engine says: in order, and not later than the sound.
         let now = self.secs();
-        let start = (self.base + span.start).max(self.floor).min(now);
-        let span = Span { start, end: (self.base + span.end).max(start).min(now) };
-        if settled && !text.is_empty() {
-            self.floor = span.end;
-            self.said.push_back(span);
-            while self.said.front().is_some_and(|s| s.end < now - AGAIN) {
+        let start = start.max(self.floor).min(now);
+        words.span = Span { start, end: end.max(start).min(now) };
+        self.partial = (!words.settled).then(|| words.clone());
+        if words.settled && !words.text.is_empty() {
+            self.floor = words.span.end;
+            self.said.push_back(words.span);
+            // One that catches up is compared with them.
+            while self.next.is_none() && self.said.front().is_some_and(|s| s.end < now - AGAIN) {
                 self.said.pop_front();
             }
         }
-        let words = Words { settled, text: text.into(), span };
         if self.speaker == Speaker::Mine {
-            self.held.push_back((Instant::now(), words));
+            self.held.push_back((at, words));
         } else {
             self.send(words);
         }
@@ -294,10 +377,8 @@ impl Lane {
 
         if let Some(first) = self.first.take() {
             match self.step(first) {
-                Step::Waits(c) => self.first = Some(c),
-                Step::Ready(h) => self.take_over(self.lang, h)?,
-                // The other language may still work.
-                Step::Failed(why) => self.broken = Some(why),
+                Ok(c) => self.first = c,
+                Err(why) => self.breaks(why),
             }
         }
 
@@ -308,17 +389,16 @@ impl Lane {
             _ => self.open(self.target),
         };
         let lang = next.lang;
-        let failed = match self.step(next) {
-            Step::Waits(c) => {
-                self.next = Some(c);
-                false
+        match self.step(next) {
+            Ok(c) => self.next = c,
+            Err(_) if lang == self.target => {
+                self.target = self.lang;
+                // Else the side is lost, which says it all.
+                if self.broken.is_none() {
+                    self.shared.out.send(Event::LangFailed { speaker: self.speaker, lang });
+                }
             }
-            Step::Ready(h) => self.take_over(lang, h).is_err(),
-            Step::Failed(_) => true,
-        };
-        if failed && lang == self.target {
-            self.target = self.lang;
-            self.shared.out.send(Event::LangFailed { speaker: self.speaker, lang });
+            Err(_) => {}
         }
         Ok(())
     }
@@ -330,97 +410,187 @@ impl Lane {
         let _ = spawn("opening", move || {
             let _ = tx.send(engine.open(lang));
         });
-        Coming { lang, stage: Stage::Opening(opening) }
+        Coming { lang, stage: Stage::Opening(opening), alive: Instant::now() }
     }
 
-    fn step(&mut self, c: Coming) -> Step {
-        let lang = c.lang;
-        match c.stage {
+    /// Gets `c` further, if it can; None once it has taken over.
+    fn step(&mut self, mut c: Coming) -> Result<Option<Coming>, Why> {
+        c.stage = match c.stage {
             Stage::Opening(opening) => match opening.try_recv() {
-                Err(TryRecvError::Empty) => Step::Waits(Coming { lang, stage: Stage::Opening(opening) }),
-                Err(TryRecvError::Disconnected) => Step::Failed(Why::Failed("the transcriber crashed".into())),
-                Ok(Err(e)) => Step::Failed(failed(e)),
+                Err(TryRecvError::Empty) => Stage::Opening(opening),
+                Err(TryRecvError::Disconnected) => return Err(crashed()),
+                Ok(Err(e)) => return Err(failed(e)),
                 Ok(Ok(h)) => {
                     if let Some(opened) = self.opened.take() {
                         let _ = opened.send(Ok(()));
                     }
-                    Step::Waits(Coming { lang, stage: Stage::Loading(h) })
+                    Stage::Loading(Ear(h))
                 }
             },
-            Stage::Loading(mut h) => {
+            Stage::Loading(mut ear) => {
                 let mut ready = false;
-                for heard in h.poll() {
+                for heard in ear.poll() {
                     match heard {
-                        Heard::Downloading => self.shared.out.send(Event::Downloading),
+                        Heard::Downloading => {
+                            c.alive = Instant::now();
+                            self.shared.out.send(Event::Downloading);
+                        }
                         Heard::Ready => ready = true,
-                        Heard::Failed(why) => return Step::Failed(why),
+                        Heard::Failed(why) => return Err(why),
                         // It got no sound yet.
                         Heard::Partial(..) | Heard::Final(..) => {}
                     }
                 }
-                if ready { Step::Ready(h) } else { Step::Waits(Coming { lang, stage: Stage::Loading(h) }) }
+                if ready {
+                    let trial = self.hear_again(&mut ear)?;
+                    Stage::CatchingUp(ear, trial)
+                } else {
+                    Stage::Loading(ear)
+                }
             }
+            Stage::CatchingUp(mut ear, mut trial) => {
+                for heard in ear.poll() {
+                    match heard {
+                        Heard::Partial(text, span) => trial.hear(false, &text, span),
+                        Heard::Final(text, span) => trial.hear(true, &text, span),
+                        Heard::Failed(why) => return Err(why),
+                        Heard::Downloading | Heard::Ready => {}
+                    }
+                }
+                Stage::CatchingUp(ear, trial)
+            }
+            Stage::Broken(why) => return Err(why),
+        };
+        if let Stage::CatchingUp(ear, trial) = c.stage {
+            let late = trial.since.elapsed() >= self.engine.catch_up_timeout();
+            let Some(over) = self.caught_up(&trial).or(late.then_some(Over::Now)) else {
+                return Ok(Some(Coming { stage: Stage::CatchingUp(ear, trial), ..c }));
+            };
+            self.hand_over(c.lang, trial, over);
+            self.now = Some(ear);
+            return Ok(None);
         }
+        if c.alive.elapsed() >= self.engine.load_timeout() {
+            return Err(Why::Failed("the transcriber took too long to load".into()));
+        }
+        Ok(Some(c))
     }
 
-    /// `h` is ready.
-    fn take_over(&mut self, lang: Lang, h: Box<dyn Hearing>) -> Result<(), Why> {
-        let silent = self.now.is_none();
-        self.hand_over(lang, h)?;
-        if silent {
-            self.shared.out.send(Event::Ready(self.speaker));
-        }
-        Ok(())
-    }
-
-    /// `h` hears the last seconds and goes on from there. If it can't, nothing
-    /// has changed.
-    fn hand_over(&mut self, lang: Lang, mut h: Box<dyn Hearing>) -> Result<(), Why> {
-        let mut from = self.recent.first() as f64 / RATE;
-        // Not in the middle of a sentence.
-        if let Some(s) = self.said.iter().find(|s| s.start < from && from < s.end) {
-            from = s.end;
-        }
+    /// The last seconds go to `ear`, which is ready.
+    fn hear_again(&self, ear: &mut Ear) -> Result<Trial, Why> {
+        let from = self.not_inside(self.recent.first() as f64 / RATE);
         let sample = ((from * RATE).round() as usize).clamp(self.recent.first(), self.recent.total);
         let sound = self.recent.since(sample);
         if !sound.is_empty() {
-            h.push(&sound).map_err(failed)?;
+            ear.push(&sound)?;
         }
+        Ok(Trial { base: sample as f64 / RATE, from, since: Instant::now(), heard: None, words: vec![] })
+    }
+
+    /// `at`, or the end of the sentence that this would cut.
+    fn not_inside(&self, at: f64) -> f64 {
+        self.said.iter().find(|s| s.start < at && at < s.end).map_or(at, |s| s.end)
+    }
+
+    /// Where it may take over without a word being lost, if it may.
+    fn caught_up(&self, trial: &Trial) -> Option<Over> {
+        // A long sentence may have been settled since.
+        let from = self.not_inside(trial.from);
+        let last = self.partial.as_ref().map(|w| w.span).or(self.said.back().copied());
+        let end = last.map_or(0.0, |s| s.end);
+        (end <= from || trial.heard.is_some_and(|h| h >= end - CLOSE_TO)).then_some(Over::From(from))
+    }
+
+    /// What `trial` heard counts now, and what comes after it.
+    fn hand_over(&mut self, lang: Lang, trial: Trial, over: Over) {
+        let (from, counts) = match over {
+            Over::From(from) => {
+                if lang != self.lang {
+                    self.held.retain(|(_, w)| w.settled && w.span.start < from);
+                    self.said.retain(|s| s.start < from);
+                }
+                (from, from)
+            }
+            Over::Now => {
+                // Nobody will settle it any more.
+                if let Some(rest) = self.partial.take() {
+                    self.words(Instant::now(), Words { settled: true, ..rest });
+                }
+                // What was said since then only the new one can tell.
+                (self.secs(), self.said.back().map_or(trial.from, |s| s.end.max(trial.from)))
+            }
+        };
         if lang != self.lang {
-            // The old words before `from` stay, the others are void.
-            self.held.retain(|(_, w)| w.settled && w.span.start < from);
             self.release(true);
-            self.said.retain(|s| s.start < from);
             if self.speaker == Speaker::Theirs {
                 lock(&self.shared.theirs).again(lang, from);
             }
             self.shared.out.send(Event::Lang { speaker: self.speaker, lang, from });
             self.shown = false;
         }
-        (self.first, self.broken) = (None, None);
-        (self.now, self.base, self.lang, self.floor) = (Some(h), sample as f64 / RATE, lang, from);
-        Ok(())
+        if !std::mem::replace(&mut self.ready, true) {
+            self.shared.out.send(Event::Ready(self.speaker));
+        }
+        (self.first, self.broken, self.partial) = (None, None, None);
+        (self.lang, self.base, self.from, self.floor) = (lang, trial.base, counts, from);
+        for (at, words) in trial.words {
+            self.words(at, words);
+        }
     }
 
     /// The sound is over: the last words.
     fn finish(&mut self) -> Result<(), Why> {
-        // One that isn't ready yet may still make something of what there is.
-        for c in [self.next.take(), self.first.take()].into_iter().flatten() {
-            if self.now.is_none()
-                && let Stage::Loading(h) = c.stage
-            {
-                let _ = self.hand_over(c.lang, h);
-            }
-        }
+        let coming = [self.next.take(), self.first.take()];
         if let Some(now) = self.now.take() {
-            let heard = now.finish();
-            self.hear(heard)?;
+            // A language that hasn't caught up doesn't count.
+            drop(coming);
+            let heard = self.last_words(now);
+            self.hear(heard);
+        } else {
+            let _ = coming.into_iter().flatten().any(|c| self.finish_coming(c));
         }
         self.release(false);
         while !self.held.is_empty() {
             sleep(TICK / 4);
             self.release(false);
         }
-        Ok(())
+        self.broken.take().map_or(Ok(()), Err)
+    }
+
+    /// With nothing else there, even one that isn't ready may make something
+    /// of the sound. Whether it did.
+    fn finish_coming(&mut self, c: Coming) -> bool {
+        let (ear, mut trial) = match c.stage {
+            Stage::CatchingUp(ear, trial) => (ear, trial),
+            Stage::Loading(mut ear) => match self.hear_again(&mut ear) {
+                Ok(trial) => (ear, trial),
+                Err(_) => return false,
+            },
+            Stage::Opening(_) | Stage::Broken(_) => return false,
+        };
+        for heard in self.last_words(ear) {
+            match heard {
+                Heard::Partial(text, span) => trial.hear(false, &text, span),
+                Heard::Final(text, span) => trial.hear(true, &text, span),
+                Heard::Failed(why) if c.lang == self.lang => self.breaks(why),
+                Heard::Downloading | Heard::Ready | Heard::Failed(_) => {}
+            }
+        }
+        let over = self.caught_up(&trial).filter(|_| trial.heard.is_some());
+        over.map(|over| self.hand_over(c.lang, trial, over)).is_some()
+    }
+
+    /// Meanwhile the held words go on.
+    fn last_words(&mut self, ear: Ear) -> Vec<Heard> {
+        let last = ear.finish();
+        let since = self.shared.ending.get().map_or_else(Instant::now, |e| e.0);
+        loop {
+            match last.recv_timeout(TICK) {
+                Ok(heard) => return heard,
+                Err(RecvTimeoutError::Disconnected) => return vec![Heard::Failed(crashed())],
+                Err(RecvTimeoutError::Timeout) if since.elapsed() >= LAST_WORDS => return vec![],
+                Err(RecvTimeoutError::Timeout) => self.release(false),
+            }
+        }
     }
 }

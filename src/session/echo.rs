@@ -11,6 +11,11 @@ use crate::Lang;
 const FADED: f64 = 1.0;
 /// More of their sentences than anyone of the person's lasts.
 const KEPT: usize = 200;
+/// Up to so many characters anyone may say by chance while they do.
+const SHORT: usize = 6;
+/// Seconds after an echo in which there may be another: someone may have put
+/// on headphones since.
+const LEAKS: f64 = 120.0;
 
 /// What the computer's side said lately.
 pub(super) struct Theirs {
@@ -20,13 +25,16 @@ pub(super) struct Theirs {
     /// How far its sound got, and when it was last not silent.
     heard_to: f64,
     loud_at: f64,
+    /// When the microphone was last found to hear the loudspeakers.
+    leaked_at: f64,
     /// Nothing more comes from it.
     pub over: bool,
 }
 
 impl Theirs {
     pub fn new(lang: Lang) -> Theirs {
-        Theirs { lang, finals: VecDeque::new(), partial: None, heard_to: 0.0, loud_at: f64::NEG_INFINITY, over: false }
+        let never = f64::NEG_INFINITY;
+        Theirs { lang, finals: VecDeque::new(), partial: None, heard_to: 0.0, loud_at: never, leaked_at: never, over: false }
     }
 
     pub fn sound(&mut self, samples: &[f32], to: f64) {
@@ -34,6 +42,15 @@ impl Theirs {
         if samples.iter().any(|v| v.abs() > 0.001) {
             self.loud_at = to;
         }
+    }
+
+    #[cfg(test)]
+    pub fn heard_to(&self) -> f64 {
+        self.heard_to
+    }
+
+    pub fn leaks(&mut self, at: f64) {
+        self.leaked_at = self.leaked_at.max(at);
     }
 
     pub fn said(&mut self, words: &Words) {
@@ -51,7 +68,7 @@ impl Theirs {
         }
     }
 
-    /// It hears again in `lang` from `from` on.
+    /// It is in `lang` from `from` on.
     pub fn again(&mut self, lang: Lang, from: f64) {
         self.lang = lang;
         self.partial = None;
@@ -59,17 +76,20 @@ impl Theirs {
     }
 
     /// Whether `mine`, in `lang`, is an echo; None if that may still turn out.
-    pub fn echo(&self, mine: &Words, lang: Lang) -> Option<bool> {
+    pub fn echo(&mut self, mine: &Words, lang: Lang) -> Option<bool> {
         let (start, end) = (mine.span.start, mine.span.end);
         let shared = |t: &Words| (t.span.end.min(end) - t.span.start.max(start)).max(0.0);
         let near: Vec<&Words> = self.finals.iter().chain(&self.partial).filter(|t| shared(t) > 0.0).collect();
         // Saying the same before or after them doesn't count.
         if !near.is_empty() && near.iter().map(|t| shared(t)).sum::<f64>() >= 0.5 * (end - start) {
-            let text = near.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join("\n");
-            let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
-            let word = plain(&mine.text);
-            // Or a word or two that slipped through.
-            if same(&mine.text, &text) || (word.chars().count() <= 6 && plain(&text).contains(&word)) {
+            let theirs = pieces(&near.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join("\n"));
+            let words = pieces(&mine.text);
+            if words.iter().map(|w| w.chars().count()).sum::<usize>() > SHORT {
+                if same(&words, &theirs) {
+                    self.leaks(end);
+                    return Some(true);
+                }
+            } else if start - self.leaked_at < LEAKS && !words.is_empty() && (same(&words, &theirs) || theirs.windows(words.len()).any(|w| w == words)) {
                 return Some(true);
             }
         }
@@ -80,16 +100,26 @@ impl Theirs {
     }
 }
 
-/// Whether `text` is `other` heard once more.
-fn same(text: &str, other: &str) -> bool {
-    let have: HashSet<String> = bits(other).into_iter().collect();
-    let want = bits(text);
+/// Whether `words` are `others` heard once more.
+fn same(words: &[String], others: &[String]) -> bool {
+    let have: HashSet<String> = bits(others).into_iter().collect();
+    let want = bits(words);
     want.len() >= 2 && want.iter().filter(|w| have.contains(*w)).count() as f32 >= 0.6 * want.len() as f32
 }
 
+fn latin(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+}
+
 /// Latin words, numbers and pairs of Chinese characters.
-fn bits(s: &str) -> Vec<String> {
-    let latin = |c: char| c.is_ascii_alphanumeric();
+fn bits(pieces: &[String]) -> Vec<String> {
+    let word = |p: &String| p.chars().all(latin);
+    let pairs = pieces.windows(2).filter(|w| !w.iter().any(word)).map(|w| w.concat());
+    pieces.iter().filter(|p| word(p)).cloned().chain(pairs).collect()
+}
+
+/// Latin words, numbers and single other characters.
+fn pieces(s: &str) -> Vec<String> {
     let mut pieces: Vec<String> = vec![];
     let mut open = false;
     for c in s.chars() {
@@ -113,9 +143,7 @@ fn bits(s: &str) -> Vec<String> {
         }
         open = latin(c);
     }
-    let word = |p: &String| p.chars().all(latin);
-    let pairs = pieces.windows(2).filter(|w| !w.iter().any(word)).map(|w| w.concat());
-    pieces.iter().filter(|p| word(p)).cloned().chain(pairs).collect()
+    pieces
 }
 
 #[cfg(test)]
@@ -133,13 +161,28 @@ mod tests {
         t.sound(&[0.1], 30.0);
         t.said(&words("Have you used Kubernetes before", 20.0, 22.0));
         t.said(&words("So you have used Kubernetes before", 26.0, 28.0));
-        let echo = |text, start, end| t.echo(&words(text, start, end), Lang::EnUs);
-        assert_eq!(echo("have you use Kubernetes before?", 20.2, 22.2), Some(true));
-        assert_eq!(echo("so you", 26.2, 26.6), Some(true));
+        let mut echo = |text, start, end| t.echo(&words(text, start, end), Lang::EnUs);
         assert_eq!(echo("Yes I have used Kubernetes before", 22.4, 25.0), Some(false));
         assert_eq!(echo("Yes I did", 26.5, 27.5), Some(false));
+        assert_eq!(echo("so you", 26.2, 26.6), Some(false), "no loudspeakers so far");
+        assert_eq!(echo("have you use Kubernetes before?", 20.2, 22.2), Some(true));
+        assert_eq!(echo("so you", 26.2, 26.6), Some(true));
         assert_eq!(echo("Kubernetes", 28.5, 29.0), None, "they may have said it, but not settled yet");
         assert_eq!(t.echo(&words("別的語言", 26.5, 27.5), Lang::ZhTw), None);
+    }
+
+    #[test]
+    fn short_answers_count_unless_the_loudspeakers_are_heard() {
+        for (theirs, mine, other) in [("你覺得對不對，有沒有", "對", "好"), ("好的好的我們繼續", "好的好的", "可以"), ("do you know that", "know", "no")] {
+            let mut t = Theirs::new(Lang::ZhTw);
+            t.said(&words(theirs, 1.0, 5.0));
+            assert_eq!(t.echo(&words(mine, 2.0, 2.5), Lang::ZhTw), Some(false), "{mine}");
+            t.leaks(1.0);
+            assert_eq!(t.echo(&words(mine, 2.0, 2.5), Lang::ZhTw), Some(true), "{mine}");
+            assert_eq!(t.echo(&words(other, 2.0, 2.5), Lang::ZhTw), Some(false), "{other}");
+            t.said(&words(theirs, 200.0, 205.0));
+            assert_eq!(t.echo(&words(mine, 201.0, 202.0), Lang::ZhTw), Some(false), "long ago");
+        }
     }
 
     #[test]

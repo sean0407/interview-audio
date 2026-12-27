@@ -28,14 +28,16 @@ const RATE: f64 = 48000.0;
 const FRAME: usize = 960;
 /// How often a side looks at its engine when no sound comes.
 const TICK: Duration = Duration::from_millis(20);
-/// Pieces of sound on their way to a side, about 10 seconds.
-const QUEUE: usize = 512;
+/// Pieces of sound on their way to a side, about 10 seconds; a test needn't
+/// wait that long until it is full.
+const QUEUE: usize = if cfg!(test) { 200 } else { 512 };
 /// How long `start` waits for a side to open.
 const OPEN: Duration = Duration::from_secs(5);
-/// `stop` returns within 2 seconds. A bit before, the microphone's words no
-/// longer wait for what the other side says.
-const CLOSE: Duration = Duration::from_millis(1900);
-const LAST_WORDS: Duration = Duration::from_millis(1700);
+/// `stop` returns within 5 seconds: `finish` has 4. A bit before, no words wait
+/// for anything any more. Dropping it takes at most 2.
+const CLOSE: Duration = Duration::from_millis(4900);
+const LAST_WORDS: Duration = Duration::from_millis(4600);
+const DROP: Duration = Duration::from_millis(1900);
 
 /// Text on the shared timeline; `settled`: a `Final`, which may be empty.
 #[derive(Clone, Debug)]
@@ -43,6 +45,13 @@ struct Words {
     settled: bool,
     text: String,
     span: Span,
+}
+
+impl Words {
+    /// `span` counts from `base`.
+    fn new(settled: bool, text: &str, base: f64, span: Span) -> Words {
+        Words { settled, text: text.trim().into(), span: Span { start: base + span.start, end: base + span.end } }
+    }
 }
 
 struct Shared {
@@ -135,7 +144,8 @@ impl Session {
     fn close(&self, last_words: bool) -> Vec<Event> {
         let (since, _) = *self.shared.ending.get_or_init(|| (Instant::now(), last_words));
         // Nothing is ever sent. What is stuck goes on without us.
-        let _ = self.done.recv_timeout(CLOSE.saturating_sub(since.elapsed()));
+        let limit = if last_words { CLOSE } else { DROP };
+        let _ = self.done.recv_timeout(limit.saturating_sub(since.elapsed()));
         self.shared.out.send(Event::Stopped);
         self.events.iter().collect()
     }
@@ -199,8 +209,9 @@ fn play(shared: &Shared, mut sinks: (Sink, Sink), theirs: &[f32], mine: &[f32], 
             p
         };
         let (theirs, mut mine) = (piece(theirs), piece(mine));
-        gate.plays(&theirs);
-        gate.mine(&mut mine);
+        if gate.pass(&theirs, &mut mine) {
+            lock(&shared.theirs).leaks(to as f64 / RATE);
+        }
         sinks.0.give(theirs, shared);
         sinks.1.give(mine, shared);
     }
