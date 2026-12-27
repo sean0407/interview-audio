@@ -19,6 +19,7 @@ pub enum Event {
     Partial { speaker: Speaker, text: String, span: Span }, // 會被同一路的下一個 Partial 或 Final 取代
     Final   { speaker: Speaker, text: String, span: Span }, // 不再改；每一路依時間先後
     Lang { speaker: Speaker, lang: Lang, from: f64 }, // 這一路已換成新語言；from 之後的舊文字全部作廢，由新語言重新給
+    LangFailed { speaker: Speaker, lang: Lang },     // 這一路換不成，照舊語言繼續
     Lost { speaker: Speaker, why: Why },          // 這一路停了，另一路繼續
     Stopped,                                      // 最後一個事件
 }
@@ -47,10 +48,13 @@ pub enum Heard { Downloading, Ready, Partial(String, Span), Final(String, Span),
 - 時間：`Heard` 的 `Span` 從那個 `Hearing` 收到的第一個樣本起算，由 `Session` 換算成共用時間軸。`Samples` 第 i 個樣本就是第 i/48000 秒；放完不會自動結束。
 - 換語言：`Event::Lang` 的 `from` 是重聽的起點（不早於 10 秒前，也不切在一句話中間）。收的人把這一路 `start >= from` 的舊文字丟掉。扣掉作廢的，每一路的 `Final` 仍然依序且不重疊。還沒定稿的 `Partial` 在換手時作廢。兩路各自換；一路失敗時那一路照舊，另一路照換。
 - 已知限制：換手時一句話已經講超過 10 秒還沒定稿，10 秒以前的部分不會留下。
+- 送出過的 `Partial` 後來判定是回音，或定稿是空白時，送一個空字的 `Partial`，收的人把那一路還沒定稿的字清掉。定稿正常時不送。
+- `set_lang` 之後每一路一定收到 `Lang`、`LangFailed` 其中一個，除非被更新的 `set_lang` 取代，或那一路已經 `Lost`、整場已停止。
+- 對方有聲音時，麥克風的 `Partial` 也會等，最多 1 秒；對方安靜超過 1 秒就不等。
 - 回音：`Samples` 與 `Call` 都過濾。麥克風的句子可能比系統聲音早定稿，要等到能判斷才送出，最多多等 1 秒。樣本原樣交給辨識，可以換成靜音，不能縮放。
 - 關閉：`stop` 或丟棄 2 秒內返回，兩路同時收尾；卡住的 `finish` 留在背景，最晚 8 秒內清乾淨。
 - 開不起來：一路失敗送 `Lost`，另一路繼續；兩路都失敗，`start` 回 `Err`。
-- 事件沒人收時最多留 10,000 個；丟的是最舊的 `Partial`，再來才是其他，`Lost` 與 `Stopped` 不丟。
+- 事件沒人收時最多留 10,000 個；丟的是最舊的 `Partial`，再來才是其他，`Lost`、`Lang`、`LangFailed` 與 `Stopped` 不丟。
 - `Result` 是 `anyhow::Result`。
 - `engine::apple()`：Mac 的系統辨識（隨附的 Swift 小程式）。`engine::fake(劇本)`：測試替身。之後的 `engine::local()`：Windows。三者通過同一套 `tests/contract.rs`。
 - Mac 特有的 API 只能出現在 `src/mac/`，其餘要能在 Windows 編譯；雲端測試同時在 Mac 與 Windows 編譯。
