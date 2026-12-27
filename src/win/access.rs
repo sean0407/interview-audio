@@ -81,7 +81,7 @@ mod tests {
     #[test]
     fn what_windows_says_of_the_permission() {
         let one = || capability().and_then(|c| c.CheckAccess()).map(|s| s.0).map_err(|e| e.code().0);
-        let row = || (0..12).map(|_| one()).collect::<Vec<_>>();
+        let row = move || (0..12).map(|_| one()).collect::<Vec<_>>();
         println!("one after the other: {:?}", row());
         sleep(Duration::from_millis(500));
         println!("half a second later: {:?}", row());
