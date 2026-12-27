@@ -1,0 +1,925 @@
+//! The agreed rules of CONTRACT.md, by section. Time limits are generous, so a
+//! busy computer doesn't fail them; what must not happen is checked up to a
+//! later event that must.
+
+#![allow(non_snake_case)]
+
+use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
+
+use interview_audio::engine::{Fake, Line, Model, Script, What, fake, voice};
+use interview_audio::{Engine, Event, Heard, Input, Lang, Session, Span, Speaker, Why};
+
+const THEIRS: Speaker = Speaker::Theirs;
+const MINE: Speaker = Speaker::Mine;
+const ZH: Lang = Lang::ZhTw;
+const EN: Lang = Lang::EnUs;
+
+/// How long to wait for something that must happen.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// "2 秒內", with room for a busy computer.
+const CLOSE: Duration = Duration::from_millis(3000);
+
+// ---- the script ----
+
+fn line(speaker: Speaker, lang: Lang, at: f64, what: What) -> Line {
+    Line { speaker, lang, at, what }
+}
+
+fn span(start: f64, end: f64) -> Span {
+    Span { start, end }
+}
+
+fn said(speaker: Speaker, lang: Lang, at: f64, text: &str, start: f64, end: f64) -> Line {
+    line(speaker, lang, at, What::Final(text.into(), span(start, end)))
+}
+
+fn saying(speaker: Speaker, lang: Lang, at: f64, text: &str, start: f64, end: f64) -> Line {
+    line(speaker, lang, at, What::Partial(text.into(), span(start, end)))
+}
+
+fn script(lines: Vec<Line>) -> Script {
+    Script { lines, ..Script::default() }
+}
+
+// ---- the session ----
+
+/// A session and the events it has given so far.
+struct Run {
+    session: Session,
+    got: Vec<Event>,
+}
+
+fn samples(secs: f64, realtime: bool) -> Input {
+    Input::Samples { theirs: voice(THEIRS, secs), mine: voice(MINE, secs), realtime }
+}
+
+fn begin(input: Input, engine: Arc<dyn Engine>) -> Run {
+    Run { session: Session::start(input, ZH, engine).expect("start"), got: vec![] }
+}
+
+/// Both sides, `secs` of sound at the speed of talk.
+fn run(engine: &Arc<Fake>, secs: f64) -> Run {
+    begin(samples(secs, true), engine.clone())
+}
+
+impl Run {
+    #[track_caller]
+    fn until(&mut self, what: &str, done: impl Fn(&[Event]) -> bool) {
+        let deadline = Instant::now() + PATIENCE + Duration::from_secs(8);
+        while !done(&self.got) {
+            match self.session.events().recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(e) => self.got.push(e),
+                Err(RecvTimeoutError::Timeout) => panic!("never came: {what}; got {:?}", self.got),
+                Err(RecvTimeoutError::Disconnected) => panic!("the events ended before {what}; got {:?}", self.got),
+            }
+        }
+    }
+
+    #[track_caller]
+    fn until_final(&mut self, text: &str) {
+        self.until(text, |got| finals(got).iter().any(|f| f.1 == text));
+    }
+
+    #[track_caller]
+    fn until_ready(&mut self) {
+        self.until("Ready on both sides", |got| [THEIRS, MINE].iter().all(|s| got.contains(&Event::Ready(*s))));
+    }
+
+    /// Stops; all the events there were, with the rules that always hold.
+    #[track_caller]
+    fn stop(mut self) -> Vec<Event> {
+        let t = Instant::now();
+        let rest = self.session.stop();
+        let took = t.elapsed();
+        assert!(took < CLOSE, "stop took {took:?}");
+        self.got.extend(rest);
+        ends_well(&self.got);
+        self.got
+    }
+}
+
+/// `Stopped` once and last; after `Lost` nothing more from that side.
+#[track_caller]
+fn ends_well(got: &[Event]) {
+    let stops = got.iter().filter(|e| **e == Event::Stopped).count();
+    assert!(stops == 1 && got.last() == Some(&Event::Stopped), "Stopped must be once and last: {got:?}");
+    for (i, e) in got.iter().enumerate() {
+        let Event::Lost { speaker, .. } = e else { continue };
+        let after = got[i + 1..].iter().find(|e| of(e) == Some(*speaker));
+        assert!(after.is_none(), "after Lost({speaker:?}) came {after:?}");
+    }
+}
+
+fn of(e: &Event) -> Option<Speaker> {
+    match e {
+        Event::Ready(s) | Event::Lang(s, _) => Some(*s),
+        Event::Partial { speaker, .. } | Event::Final { speaker, .. } | Event::Lost { speaker, .. } => Some(*speaker),
+        _ => None,
+    }
+}
+
+fn finals(got: &[Event]) -> Vec<(Speaker, String, Span)> {
+    got.iter()
+        .filter_map(|e| match e {
+            Event::Final { speaker, text, span } => Some((*speaker, text.clone(), *span)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn texts(got: &[Event], speaker: Speaker) -> Vec<String> {
+    finals(got).into_iter().filter(|f| f.0 == speaker).map(|f| f.1).collect()
+}
+
+fn lost(got: &[Event]) -> Vec<(Speaker, Why)> {
+    got.iter()
+        .filter_map(|e| match e {
+            Event::Lost { speaker, why } => Some((*speaker, why.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[track_caller]
+fn at(got: &[Event], text: &str, start: f64, end: f64) {
+    let f = finals(got).into_iter().find(|f| f.1 == text).unwrap_or_else(|| panic!("no {text}: {got:?}"));
+    assert!((f.2.start - start).abs() < 0.1 && (f.2.end - end).abs() < 0.1, "{text} at {:?}, not {start}..{end}", f.2);
+}
+
+/// Each side's finals one after the other.
+#[track_caller]
+fn in_order(finals: &[(Speaker, String, Span)]) {
+    for side in [THEIRS, MINE, Speaker::Room] {
+        let own: Vec<_> = finals.iter().filter(|f| f.0 == side).collect();
+        for f in &own {
+            assert!(f.2.start >= 0.0 && f.2.end >= f.2.start, "{f:?}");
+        }
+        for pair in own.windows(2) {
+            assert!(pair[1].2.start >= pair[0].2.end - 0.02, "out of order or overlapping: {pair:?}");
+        }
+    }
+}
+
+#[track_caller]
+fn eventually(what: &str, limit: Duration, done: impl Fn() -> bool) {
+    let t = Instant::now();
+    while !done() {
+        assert!(t.elapsed() < limit, "not within {limit:?}: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Nothing of the session is left that uses the engine.
+#[track_caller]
+fn all_closed(engine: &Arc<Fake>, limit: Duration) {
+    eventually("every Hearing dropped", limit, || engine.ears().iter().all(|e| e.dropped));
+    eventually("the threads that used the engine ended", limit, || engine.threads() == 0);
+    eventually("the engine let go of", limit, || Arc::strong_count(engine) == 1);
+}
+
+// ---- what any engine has to do (apple() joins in W1) ----
+
+/// `介面` `Hearing`: push and poll don't wait, finish takes at most 4 seconds,
+/// silence makes no words.
+fn hearing_contract(engine: Arc<dyn Engine>) {
+    for lang in [ZH, EN] {
+        let mut h = engine.open(lang).expect("open");
+        let t = Instant::now();
+        let mut heard = h.poll();
+        assert!(t.elapsed() < Duration::from_secs(1), "poll waited");
+        let t = Instant::now();
+        for _ in 0..300 {
+            // It may say it can't keep up, but not make the caller wait.
+            if h.push(&[0.0; 4800]).is_err() {
+                break;
+            }
+        }
+        assert!(t.elapsed() < Duration::from_secs(3), "push waited {:?}", t.elapsed());
+        heard.extend(h.poll());
+        let t = Instant::now();
+        heard.extend(h.finish());
+        assert!(t.elapsed() < Duration::from_secs(5), "finish took {:?}", t.elapsed());
+        let words = heard.iter().find(|h| matches!(h, Heard::Final(t, _) if !t.trim().is_empty()));
+        assert!(words.is_none(), "words out of silence: {words:?}");
+    }
+}
+
+/// Ready on both sides, no words out of silence or noise, and it closes.
+fn session_contract(engine: Arc<dyn Engine>) {
+    let mut x = 1u32;
+    let noise: Vec<f32> = (0..96_000)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x as i32 as f32 / i32::MAX as f32) * 0.003
+        })
+        .collect();
+    for (theirs, mine) in [(vec![], vec![]), (vec![0.0; 96_000], vec![0.0; 96_000]), (noise.clone(), noise)] {
+        let empty = theirs.is_empty();
+        let mut r = begin(Input::Samples { theirs, mine, realtime: false }, engine.clone());
+        if !empty {
+            r.until_ready();
+        }
+        let got = r.stop();
+        assert!(finals(&got).is_empty(), "words out of nothing: {got:?}");
+        assert!(lost(&got).is_empty(), "{got:?}");
+    }
+}
+
+#[allow(non_snake_case)]
+mod 介面 {
+    use super::*;
+
+    #[test]
+    fn Hearing_the_fake_engine_keeps_to_it() {
+        hearing_contract(fake(Script::default()));
+    }
+
+    #[test]
+    fn Session_empty_silent_and_noisy_input() {
+        session_contract(fake(Script::default()));
+    }
+
+    #[test]
+    fn Event_blank_words_are_not_sent_on() {
+        let engine = fake(script(vec![
+            said(THEIRS, ZH, 0.5, "", 0.1, 0.4),
+            said(MINE, ZH, 0.7, "  \n", 0.5, 0.6),
+            said(THEIRS, ZH, 1.0, "完", 0.8, 0.9),
+            said(MINE, ZH, 1.0, "好", 0.8, 0.9),
+        ]));
+        let mut r = run(&engine, 2.0);
+        r.until_final("完");
+        r.until_final("好");
+        let got = r.stop();
+        assert!(finals(&got).iter().all(|f| !f.1.trim().is_empty()), "{got:?}");
+    }
+
+    #[test]
+    fn Event_downloading_then_ready_only_when_the_engine_is() {
+        let model = Model { ready_after: Duration::from_millis(1200), downloads: true, ..Model::default() };
+        let engine = fake(Script { zh: model, ..Script::default() });
+        let t = Instant::now();
+        let mut r = run(&engine, 3.0);
+        r.until("Downloading", |g| g.contains(&Event::Downloading));
+        assert!(!r.got.iter().any(|e| matches!(e, Event::Ready(_))), "{:?}", r.got);
+        r.until_ready();
+        assert!(t.elapsed() >= Duration::from_millis(1150), "Ready before the engine was");
+        r.stop();
+    }
+
+    #[test]
+    fn Span_both_sides_share_one_timeline() {
+        let engine = fake(script(vec![
+            said(THEIRS, ZH, 0.8, "一", 0.2, 0.7),
+            said(MINE, ZH, 1.6, "二", 1.0, 1.5),
+            said(THEIRS, ZH, 2.4, "三", 1.8, 2.3),
+            said(MINE, ZH, 3.2, "四", 2.6, 3.1),
+        ]));
+        let mut r = run(&engine, 4.0);
+        r.until_final("四");
+        r.until_final("三");
+        let got = r.stop();
+        for (text, a, b) in [("一", 0.2, 0.7), ("二", 1.0, 1.5), ("三", 1.8, 2.3), ("四", 2.6, 3.1)] {
+            at(&got, text, a, b);
+        }
+        assert_eq!(texts(&got, THEIRS), ["一", "三"]);
+        assert_eq!(texts(&got, MINE), ["二", "四"]);
+    }
+
+    #[test]
+    fn Event_finals_of_a_side_come_in_order_and_do_not_overlap() {
+        let mut lines = vec![];
+        for i in 0..20 {
+            let a = i as f64 * 0.15;
+            lines.push(said(THEIRS, ZH, a + 0.15, &format!("甲{i}"), a, a + 0.14));
+            lines.push(said(MINE, ZH, a + 0.15, &format!("乙{i}"), a, a + 0.14));
+        }
+        // Different words at the same time are not an echo.
+        let engine = fake(script(lines));
+        let mut r = run(&engine, 4.0);
+        r.until_final("甲19");
+        r.until_final("乙19");
+        let got = r.stop();
+        in_order(&finals(&got));
+        for (side, c) in [(THEIRS, "甲"), (MINE, "乙")] {
+            assert_eq!(texts(&got, side), (0..20).map(|i| format!("{c}{i}")).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn Event_partials_come_before_the_final_that_replaces_them() {
+        let engine = fake(script(vec![
+            saying(THEIRS, ZH, 0.5, "請", 0.1, 0.4),
+            saying(THEIRS, ZH, 1.0, "請自我", 0.1, 0.9),
+            said(THEIRS, ZH, 1.5, "請自我介紹", 0.1, 1.4),
+            said(THEIRS, ZH, 2.0, "謝謝", 1.6, 1.9),
+        ]));
+        let mut r = run(&engine, 3.0);
+        r.until_final("謝謝");
+        let got = r.stop();
+        let words: Vec<(bool, &str)> = got
+            .iter()
+            .filter_map(|e| match e {
+                Event::Partial { speaker: Speaker::Theirs, text, .. } => Some((false, text.as_str())),
+                Event::Final { speaker: Speaker::Theirs, text, .. } => Some((true, text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(words, [(false, "請"), (false, "請自我"), (true, "請自我介紹"), (true, "謝謝")]);
+    }
+
+    #[test]
+    fn Input_samples_at_the_speed_of_talk() {
+        let engine = fake(script(vec![said(THEIRS, ZH, 2.0, "二秒", 1.0, 1.9)]));
+        let t = Instant::now();
+        let mut r = run(&engine, 3.0);
+        r.until_final("二秒");
+        assert!(t.elapsed() >= Duration::from_millis(1800), "came after {:?}: faster than talk", t.elapsed());
+        r.stop();
+    }
+
+    #[test]
+    fn Input_samples_as_fast_as_they_go() {
+        let engine = fake(script(vec![said(THEIRS, ZH, 59.0, "末", 58.0, 58.9)]));
+        let t = Instant::now();
+        let mut r = begin(samples(60.0, false), engine.clone());
+        r.until_final("末");
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+        at(&r.stop(), "末", 58.0, 58.9);
+    }
+
+    // ---- set_lang ----
+
+    fn languages(en: Model, lines: Vec<Line>) -> Arc<Fake> {
+        fake(Script { en, lines, ..Script::default() })
+    }
+
+    fn slow(secs: f64) -> Model {
+        Model { ready_after: Duration::from_secs_f64(secs), ..Model::default() }
+    }
+
+    fn changed(got: &[Event]) -> Vec<(Speaker, Lang)> {
+        got.iter()
+            .filter_map(|e| match e {
+                Event::Lang(s, l) => Some((*s, *l)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn both_in(got: &[Event], lang: Lang) -> bool {
+        [THEIRS, MINE].iter().all(|s| changed(got).iter().rfind(|c| c.0 == *s).is_some_and(|c| c.1 == lang))
+    }
+
+    #[test]
+    fn set_lang_hands_over_when_ready_and_hears_the_last_10_seconds_again() {
+        let engine = languages(
+            slow(2.0),
+            vec![
+                said(THEIRS, ZH, 1.0, "舊一", 0.4, 0.9),
+                said(THEIRS, ZH, 2.0, "舊二", 1.4, 1.9),
+                said(THEIRS, ZH, 6.0, "舊的不算了", 5.4, 5.9),
+                said(THEIRS, EN, 1.0, "one", 0.4, 0.9),
+                said(THEIRS, EN, 2.0, "two", 1.4, 1.9),
+                said(MINE, EN, 1.3, "my words", 1.0, 1.2),
+                said(THEIRS, EN, 6.0, "three", 5.4, 5.9),
+            ],
+        );
+        let mut r = run(&engine, 8.0);
+        r.until_final("舊一");
+        let asked = Instant::now();
+        r.session.set_lang(EN);
+        // The old language goes on until the new one is ready.
+        r.until_final("舊二");
+        assert!(changed(&r.got).is_empty(), "{:?}", r.got);
+        r.until("the change", |g| both_in(g, EN));
+        assert!(asked.elapsed() >= Duration::from_millis(1800), "changed before it was ready");
+        r.until_final("three");
+        let got = r.stop();
+        assert_eq!(changed(&got).len(), 2, "one change a side: {got:?}");
+        assert!(lost(&got).is_empty());
+        assert_eq!(texts(&got, THEIRS), ["舊一", "舊二", "one", "two", "three"]);
+        assert_eq!(texts(&got, MINE), ["my words"]);
+        for (text, a, b) in [("one", 0.4, 0.9), ("two", 1.4, 1.9), ("my words", 1.0, 1.2), ("three", 5.4, 5.9)] {
+            at(&got, text, a, b);
+        }
+        for side in [THEIRS, MINE] {
+            let change = got.iter().position(|e| *e == Event::Lang(side, EN)).unwrap();
+            let early = got[..change].iter().find(|e| matches!(e, Event::Final { speaker, text, .. } if *speaker == side && text.is_ascii()));
+            assert!(early.is_none(), "new words before the change: {early:?}");
+        }
+    }
+
+    #[test]
+    fn set_lang_does_not_hear_again_what_is_older_than_10_seconds() {
+        let engine = languages(
+            Model::default(),
+            vec![
+                said(THEIRS, ZH, 13.0, "換吧", 12.4, 12.9),
+                said(THEIRS, EN, 1.5, "ancient", 0.5, 1.4),
+                said(THEIRS, EN, 10.0, "recent", 9.0, 9.9),
+                said(THEIRS, EN, 14.5, "new", 14.0, 14.4),
+            ],
+        );
+        let mut r = run(&engine, 16.0);
+        r.until_final("換吧");
+        r.session.set_lang(EN);
+        r.until_final("new");
+        let got = r.stop();
+        assert_eq!(texts(&got, THEIRS), ["換吧", "recent", "new"]);
+        at(&got, "recent", 9.0, 9.9);
+        let ears = engine.ears();
+        let again: Vec<_> = ears.iter().filter(|e| e.lang == EN && e.speaker.is_some()).collect();
+        assert!(!again.is_empty() && again.iter().all(|e| e.from >= 2.4), "heard again from {again:?}");
+    }
+
+    /// The change to English fails as `en` says; Chinese goes on on both sides.
+    fn stays(en: Model) {
+        let engine = languages(en, vec![said(THEIRS, ZH, 3.0, "照舊", 2.0, 2.9), said(MINE, ZH, 3.5, "我也是", 3.0, 3.4)]);
+        let mut r = run(&engine, 5.0);
+        r.until_ready();
+        r.session.set_lang(EN);
+        r.until_final("照舊");
+        r.until_final("我也是");
+        assert!(engine.opens() > 2, "the new language was never tried");
+        let got = r.stop();
+        assert!(changed(&got).is_empty() && lost(&got).is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn set_lang_that_cannot_open_leaves_the_old_one() {
+        stays(Model { refuses: (0..100).collect(), ..Model::default() });
+    }
+
+    #[test]
+    fn set_lang_without_a_model_leaves_the_old_one() {
+        stays(Model { ready_after: Duration::from_millis(500), broken: Some(Why::NoModel), ..Model::default() });
+    }
+
+    #[test]
+    fn set_lang_back_before_ready_changes_nothing() {
+        let engine = languages(slow(1.0), vec![said(THEIRS, EN, 0.5, "en", 0.1, 0.4), said(THEIRS, ZH, 3.0, "中", 2.0, 2.9)]);
+        let mut r = run(&engine, 5.0);
+        r.until_ready();
+        r.session.set_lang(EN);
+        eventually("English opened", PATIENCE, || engine.opens() > 2);
+        r.session.set_lang(ZH);
+        r.until_final("中");
+        let got = r.stop();
+        assert!(changed(&got).iter().all(|c| c.1 == ZH), "{got:?}");
+        assert_eq!(texts(&got, THEIRS), ["中"]);
+        all_closed(&engine, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn set_lang_many_times_only_the_last_counts() {
+        let engine = languages(slow(0.8), vec![said(THEIRS, EN, 4.0, "last", 3.0, 3.9), said(THEIRS, ZH, 4.0, "不要", 3.0, 3.9)]);
+        let mut r = run(&engine, 6.0);
+        r.until_ready();
+        r.session.set_lang(EN);
+        eventually("English opened", PATIENCE, || engine.opens() > 2);
+        for _ in 0..20 {
+            r.session.set_lang(EN);
+            r.session.set_lang(ZH);
+        }
+        r.session.set_lang(EN);
+        r.until("English on both sides", |g| both_in(g, EN));
+        r.until_final("last");
+        let got = r.stop();
+        assert!(both_in(&got, EN), "{got:?}");
+        assert_eq!(texts(&got, THEIRS), ["last"]);
+        all_closed(&engine, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn set_lang_there_and_back() {
+        let engine = languages(Model::default(), vec![said(THEIRS, EN, 2.0, "english", 1.5, 1.9), said(THEIRS, ZH, 6.0, "回來了", 5.0, 5.9)]);
+        let mut r = run(&engine, 8.0);
+        r.until_ready();
+        r.session.set_lang(EN);
+        r.until_final("english");
+        assert!(both_in(&r.got, EN), "{:?}", r.got);
+        r.session.set_lang(ZH);
+        r.until("Chinese again", |g| both_in(g, ZH));
+        r.until_final("回來了");
+        at(&r.stop(), "回來了", 5.0, 5.9);
+    }
+
+    #[test]
+    fn set_lang_to_the_same_language_does_nothing() {
+        let engine = languages(Model::default(), vec![said(THEIRS, ZH, 0.8, "一次", 0.2, 0.7), said(THEIRS, ZH, 2.5, "完", 2.0, 2.4)]);
+        let mut r = run(&engine, 3.0);
+        r.until_final("一次");
+        r.session.set_lang(ZH);
+        r.until_final("完");
+        let got = r.stop();
+        assert!(changed(&got).is_empty(), "{got:?}");
+        assert_eq!(texts(&got, THEIRS), ["一次", "完"]);
+    }
+
+    // ---- stop ----
+
+    #[test]
+    fn stop_brings_the_last_words_of_both_sides() {
+        let engine = fake(Script {
+            lines: vec![said(THEIRS, ZH, f64::INFINITY, "最後一句", 0.2, 0.8), said(MINE, ZH, f64::INFINITY, "我說完了", 1.0, 1.4)],
+            // One after the other would be too long.
+            finish_takes: Duration::from_millis(1200),
+            ..Script::default()
+        });
+        let mut r = run(&engine, 10.0);
+        r.until_ready();
+        eventually("sound up to 1.5 s", PATIENCE, || engine.ears().iter().filter(|e| e.to > 1.5).count() == 2);
+        let got = r.stop();
+        at(&got, "最後一句", 0.2, 0.8);
+        at(&got, "我說完了", 1.0, 1.4);
+    }
+
+    #[test]
+    fn stop_before_the_model_is_there() {
+        let never = Model { ready_after: Duration::from_secs(3600), downloads: true, ..Model::default() };
+        let engine = fake(Script { zh: never, ..Script::default() });
+        let mut r = run(&engine, 600.0);
+        r.until("Downloading", |g| g.contains(&Event::Downloading));
+        r.stop();
+        all_closed(&engine, CLOSE);
+    }
+
+    #[test]
+    fn stop_while_another_language_is_loading() {
+        let engine = languages(slow(3600.0), vec![]);
+        let mut r = run(&engine, 600.0);
+        r.until_ready();
+        r.session.set_lang(EN);
+        eventually("English opened", PATIENCE, || engine.opens() > 2);
+        r.stop();
+        all_closed(&engine, CLOSE);
+    }
+}
+
+#[allow(non_snake_case)]
+mod 不變的規則 {
+    use super::*;
+
+    // ---- 1: sound stays in memory ----
+
+    fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push((p.to_string_lossy().replace('\\', "/"), std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+
+    fn src() -> Vec<(String, String)> {
+        let mut out = vec![];
+        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut out);
+        assert!(out.iter().any(|f| f.0.ends_with("src/lib.rs")));
+        out
+    }
+
+    /// The lines with one of `words`, comments apart.
+    fn with_words(code: &str, words: &[&str]) -> Vec<String> {
+        code.lines().map(|l| l.split("//").next().unwrap()).filter(|l| words.iter().any(|w| l.contains(w))).map(String::from).collect()
+    }
+
+    #[test]
+    fn rule1_no_file_is_written_and_no_network_used() {
+        let words = ["std::net", "TcpStream", "TcpListener", "UdpSocket", "File::create", "fs::write", "OpenOptions", "URLSession"];
+        for (path, code) in src() {
+            let found = with_words(&code, &words);
+            assert!(found.is_empty(), "{path}: {found:?}");
+        }
+    }
+
+    // ---- 2: only between start and stop ----
+
+    #[test]
+    fn rule2_nothing_is_opened_before_start() {
+        let engine = fake(Script::default());
+        let input = samples(1.0, true);
+        assert_eq!((engine.opens(), engine.threads(), Arc::strong_count(&engine)), (0, 0, 1));
+        let mut r = begin(input, engine.clone());
+        r.until_ready();
+        assert!(engine.opens() >= 2);
+        r.stop();
+    }
+
+    #[test]
+    fn rule2_after_stop_everything_is_closed() {
+        let engine = fake(Script::default());
+        let mut r = run(&engine, 600.0);
+        r.until_ready();
+        r.stop();
+        all_closed(&engine, CLOSE);
+        let had: usize = engine.ears().iter().map(|e| e.samples).sum();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(had, engine.ears().iter().map(|e| e.samples).sum::<usize>(), "still listening");
+    }
+
+    #[test]
+    fn rule2_dropping_closes_everything() {
+        let engine = fake(Script::default());
+        let mut r = run(&engine, 600.0);
+        r.until_ready();
+        let t = Instant::now();
+        drop(r);
+        assert!(t.elapsed() < CLOSE, "drop took {:?}", t.elapsed());
+        all_closed(&engine, CLOSE);
+    }
+
+    /// A `finish` that takes its whole 4 seconds may not hold up `stop`; it
+    /// ends by itself then.
+    #[test]
+    fn rule2_a_stuck_finish_does_not_hold_up_stop() {
+        let engine = fake(Script { finish_takes: Duration::from_secs(4), ..Script::default() });
+        let mut r = run(&engine, 600.0);
+        r.until_ready();
+        r.stop();
+        all_closed(&engine, Duration::from_secs(8));
+    }
+
+    #[test]
+    fn rule2_a_stuck_finish_does_not_hold_up_drop() {
+        let engine = fake(Script { finish_takes: Duration::from_secs(4), ..Script::default() });
+        let mut r = run(&engine, 600.0);
+        r.until_ready();
+        let t = Instant::now();
+        drop(r);
+        assert!(t.elapsed() < CLOSE, "drop took {:?}", t.elapsed());
+        all_closed(&engine, Duration::from_secs(8));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn process_threads() -> usize {
+        let out = std::process::Command::new("/bin/ps").args(["-M", "-p", &std::process::id().to_string()]).output().expect("ps");
+        assert!(out.status.success(), "ps: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).lines().count() - 1
+    }
+
+    /// Run by `rule2_no_thread_stays`, alone in its process.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "counts the process's threads: rule2_no_thread_stays runs it by itself"]
+    fn threads_counted_alone() {
+        let before = process_threads();
+        for stop in [true, false] {
+            let mut r = begin(samples(600.0, true), fake(Script::default()));
+            r.until_ready();
+            if stop {
+                r.stop();
+            } else {
+                drop(r);
+            }
+            eventually("as many threads as before", CLOSE, || process_threads() <= before);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rule2_no_thread_stays() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "不變的規則::threads_counted_alone", "--ignored", "--test-threads=1"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    // ---- 3: failures are events ----
+
+    fn one_side_fails(failing: Speaker, what: What, why: Option<Why>) {
+        let other = if failing == THEIRS { MINE } else { THEIRS };
+        let engine = fake(script(vec![
+            line(failing, ZH, 1.0, what),
+            said(failing, ZH, 2.0, "不該出現", 1.5, 1.9),
+            said(other, ZH, 2.5, "還在", 2.0, 2.4),
+            said(other, ZH, f64::INFINITY, "到最後", 2.6, 2.8),
+        ]));
+        let mut r = run(&engine, 4.0);
+        r.until("Lost", |g| !lost(g).is_empty());
+        r.until_final("還在");
+        eventually("sound past 3 s", PATIENCE, || engine.ears().iter().any(|e| e.speaker == Some(other) && e.to > 3.0));
+        let got = r.stop();
+        let lost = lost(&got);
+        assert!(lost.len() == 1 && lost[0].0 == failing, "{got:?}");
+        if let Some(why) = why {
+            assert_eq!(lost[0].1, why);
+        }
+        assert!(texts(&got, failing).is_empty(), "{got:?}");
+        assert_eq!(texts(&got, other), ["還在", "到最後"]);
+    }
+
+    #[test]
+    fn rule3_theirs_fails_mine_goes_on() {
+        one_side_fails(THEIRS, What::Fail(Why::NoDevice), Some(Why::NoDevice));
+    }
+
+    #[test]
+    fn rule3_mine_fails_theirs_goes_on() {
+        one_side_fails(MINE, What::Fail(Why::NoPermission), Some(Why::NoPermission));
+    }
+
+    #[test]
+    fn rule3_a_side_that_cannot_keep_up_is_lost() {
+        one_side_fails(MINE, What::Overrun, None);
+        one_side_fails(THEIRS, What::Overrun, None);
+    }
+
+    #[test]
+    fn rule3_one_side_that_cannot_open() {
+        for refused in [0, 1] {
+            let engine = fake(Script {
+                zh: Model { refuses: vec![refused], ..Model::default() },
+                lines: vec![said(THEIRS, ZH, 1.0, "他", 0.2, 0.9), said(MINE, ZH, 1.0, "我", 0.2, 0.9)],
+                ..Script::default()
+            });
+            let mut r = run(&engine, 2.0);
+            r.until("Lost and the other's words", |g| !lost(g).is_empty() && !finals(g).is_empty());
+            let got = r.stop();
+            assert_eq!(lost(&got).len(), 1, "{got:?}");
+            let left = if lost(&got)[0].0 == THEIRS { MINE } else { THEIRS };
+            assert!(got.contains(&Event::Ready(left)), "{got:?}");
+            assert_eq!(finals(&got).iter().map(|f| f.0).collect::<Vec<_>>(), [left]);
+        }
+    }
+
+    #[test]
+    fn rule3_both_sides_fail() {
+        let engine = fake(script(vec![line(THEIRS, ZH, 0.5, What::Fail(Why::NoModel)), line(MINE, ZH, 1.0, What::Fail(Why::Failed("壞了".into())))]));
+        let mut r = run(&engine, 3.0);
+        r.until("both Lost", |g| lost(g).len() == 2);
+        let mut l = lost(&r.stop());
+        l.sort_by_key(|l| l.0 != THEIRS);
+        assert_eq!(l, [(THEIRS, Why::NoModel), (MINE, Why::Failed("壞了".into()))]);
+    }
+
+    /// Either `start` says so, or both sides are lost: no crash, no silence.
+    #[test]
+    fn rule3_nothing_can_open() {
+        let engine = fake(Script { zh: Model { refuses: (0..100).collect(), ..Model::default() }, ..Script::default() });
+        if let Ok(session) = Session::start(samples(2.0, true), ZH, engine.clone()) {
+            let mut r = Run { session, got: vec![] };
+            r.until("both Lost", |g| lost(g).len() == 2);
+            r.stop();
+        }
+        all_closed(&engine, CLOSE);
+    }
+
+    /// Nobody takes the events while there are 50 000 of them.
+    #[test]
+    fn rule3_events_that_nobody_takes_do_not_pile_up_or_block() {
+        let engine = fake(script(vec![
+            line(THEIRS, ZH, 0.5, What::Flood(50_000)),
+            line(MINE, ZH, 1.5, What::Fail(Why::NoDevice)),
+        ]));
+        let r = run(&engine, 600.0);
+        eventually("listening goes on", PATIENCE, || engine.ears().iter().any(|e| e.speaker == Some(THEIRS) && e.to > 3.0));
+        let t = Instant::now();
+        r.session.set_lang(EN);
+        r.session.set_lang(ZH);
+        assert!(t.elapsed() < Duration::from_secs(1), "set_lang waited {:?}", t.elapsed());
+        let got = r.stop();
+        assert!(got.len() <= 10_000, "{} events were kept", got.len());
+        assert_eq!(lost(&got), [(MINE, Why::NoDevice)], "a failure must not be thrown away");
+        all_closed(&engine, CLOSE);
+    }
+
+    #[test]
+    fn rule3_dropping_with_events_nobody_took() {
+        let engine = fake(script(vec![line(THEIRS, ZH, 0.5, What::Flood(50_000))]));
+        let r = run(&engine, 600.0);
+        eventually("flooded", PATIENCE, || engine.ears().iter().any(|e| e.speaker == Some(THEIRS) && e.to > 1.0));
+        let t = Instant::now();
+        drop(r);
+        assert!(t.elapsed() < CLOSE, "drop took {:?}", t.elapsed());
+        all_closed(&engine, CLOSE);
+    }
+}
+
+/// `Input::Call`: 過濾喇叭回音. `Samples` has the same two sides.
+#[allow(non_snake_case)]
+mod 介面_Input_喇叭回音 {
+    use super::*;
+
+    #[test]
+    fn what_the_loudspeakers_said_is_not_mine() {
+        let engine = fake(script(vec![
+            saying(THEIRS, ZH, 2.0, "請談談你怎麼處理模型的", 1.0, 2.0),
+            said(THEIRS, ZH, 3.3, "請談談你怎麼處理模型的幻覺", 1.0, 3.0),
+            saying(MINE, ZH, 3.4, "談談你怎麼處理模型的換覺", 1.2, 3.2),
+            // A little later and a little misheard.
+            said(MINE, ZH, 3.5, "談談你怎麼處理模型的換覺", 1.2, 3.2),
+            // The microphone's words are settled first.
+            said(MINE, ZH, 5.7, "那下一題請介紹成本優化。", 4.6, 5.6),
+            said(THEIRS, ZH, 6.0, "那下一題，請介紹成本優化", 4.5, 5.5),
+            said(MINE, ZH, 7.0, "完", 6.6, 6.9),
+        ]));
+        let mut r = run(&engine, 9.0);
+        r.until_final("完");
+        r.until_final("那下一題，請介紹成本優化");
+        let got = r.stop();
+        assert_eq!(texts(&got, MINE), ["完"], "{got:?}");
+        let partial = got.iter().find(|e| matches!(e, Event::Partial { speaker: Speaker::Mine, .. }));
+        assert!(partial.is_none(), "{partial:?}");
+        assert_eq!(texts(&got, THEIRS), ["請談談你怎麼處理模型的幻覺", "那下一題，請介紹成本優化"]);
+    }
+
+    #[test]
+    fn my_own_words_stay() {
+        let engine = fake(script(vec![
+            // Saying their words back, after them.
+            said(THEIRS, ZH, 1.6, "你用過 Kubernetes 嗎", 0.2, 1.5),
+            said(MINE, ZH, 2.8, "你用過 Kubernetes 嗎", 1.9, 2.7),
+            // And before them.
+            said(MINE, ZH, 3.8, "成本要怎麼算", 3.0, 3.7),
+            said(THEIRS, ZH, 5.2, "成本要怎麼算", 4.2, 5.0),
+            // Something else at the same time.
+            said(THEIRS, ZH, 6.6, "好的請繼續說", 5.5, 6.5),
+            said(MINE, ZH, 6.6, "我想先補充一點背景", 5.5, 6.5),
+            said(MINE, ZH, 7.2, "完", 6.8, 7.1),
+        ]));
+        let mut r = run(&engine, 9.0);
+        r.until_final("完");
+        let got = r.stop();
+        assert_eq!(texts(&got, MINE), ["你用過 Kubernetes 嗎", "成本要怎麼算", "我想先補充一點背景", "完"]);
+        assert_eq!(texts(&got, THEIRS).len(), 3);
+    }
+}
+
+/// Mac 特有的 API 只能出現在 `src/mac/`.
+#[allow(non_snake_case)]
+mod 介面_跨平台 {
+    /// Names that only build on a Mac (or not on Windows).
+    const IN_CODE: &[&str] = &[
+        "objc", "core_foundation", "core_audio", "core_media", "core_graphics", "screen_capture", "dispatch2", "block2", "libc::",
+        "std::os::macos", "std::os::unix", "std::os::fd", "#[link(", "AudioToolbox", "AVFoundation",
+    ];
+    const CRATES: &[&str] = &["objc", "core-", "coreaudio", "screencapturekit", "screen-capture", "dispatch", "block2", "libc", "mach", "apple", "cocoa", "metal"];
+
+    fn code_that_is_mac_only(code: &str) -> Vec<&str> {
+        code.lines().map(|l| l.split("//").next().unwrap()).filter(|l| IN_CODE.iter().any(|w| l.contains(w))).collect()
+    }
+
+    /// Mac crates in a manifest outside a section for a target that isn't
+    /// Windows.
+    fn mac_crates_for_all(manifest: &str) -> Vec<String> {
+        let mut section = String::new();
+        let mut found = vec![];
+        for l in manifest.lines().map(|l| l.split('#').next().unwrap().trim()) {
+            let name = if l.starts_with('[') {
+                section = l.trim_matches(['[', ']']).to_string();
+                // `[dependencies.name]`
+                section.rsplit_once("dependencies.").map(|s| s.1)
+            } else {
+                section.ends_with("dependencies").then(|| l.split(['=', '.', ' ']).next().unwrap())
+            };
+            let macs = section.starts_with("target.") && ["macos", "apple"].iter().any(|t| section.contains(t)) && !section.contains("not(");
+            if let Some(n) = name.map(|n| n.trim_matches('"'))
+                && !macs
+                && CRATES.iter().any(|c| n.starts_with(c))
+            {
+                found.push(n.to_string());
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn only_src_mac_is_mac_only() {
+        fn walk(dir: &std::path::Path, mac: &std::path::Path) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p == mac {
+                    continue;
+                }
+                if p.is_dir() {
+                    walk(&p, mac);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let code = std::fs::read_to_string(&p).unwrap();
+                    let found = code_that_is_mac_only(&code);
+                    assert!(found.is_empty(), "{}: {found:?}", p.display());
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        walk(&root.join("src"), &root.join("src").join("mac"));
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        assert_eq!(mac_crates_for_all(&manifest), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_check_finds_them() {
+        assert_eq!(code_that_is_mac_only("use objc2::rc::Retained;\n// objc is fine here\nuse std::sync::Arc;").len(), 1);
+        let manifest = "[dependencies]\nanyhow = \"1\"\nobjc2 = \"0.6\"\n[dependencies.core-foundation]\nversion = \"1\"\n\
+            [target.'cfg(target_os = \"macos\")'.dependencies]\nblock2 = \"0.6\"\n\
+            [target.'cfg(windows)'.dependencies]\nlibc = \"0.2\"\n\
+            [dev-dependencies]\ndispatch2 = \"0.3\"\n";
+        assert_eq!(mac_crates_for_all(manifest), ["objc2", "core-foundation", "libc", "dispatch2"]);
+    }
+}
