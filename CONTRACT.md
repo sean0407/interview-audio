@@ -71,6 +71,22 @@ pub enum Heard { Downloading, Ready, Partial(String, Span), Final(String, Span),
 - `engine::apple()`：Mac 的系統辨識（隨附的 Swift 小程式）。`engine::fake(劇本)`：測試替身。之後的 `engine::local()`：Windows。三者通過同一套 `tests/contract.rs`。
 - Mac 特有的 API 只能出現在 `src/mac/`，其餘要能在 Windows 編譯；雲端測試同時在 Mac 與 Windows 編譯。
 
+## 收音與 Mac 辨識
+- 收音層 `src/capture.rs` 不碰作業系統：依時間戳排到共用時間軸、補靜音、轉成 48 kHz、校正兩支裝置的時鐘漂移（兩小時內差距小於 0.1 秒）。遲到超過 0.5 秒就當靜音，每一路最多留 10 秒。系統聲音不是 48 kHz 也要能轉。
+- `Session` 的收音要留一個能注入假來源的內部入口，`Call` 與 `Room` 從收音到 `Event` 的整段接線用它測；一路 `Lost`、換裝置、停止時收音 2 秒內結束都要測到。
+- `engine::apple()` 用另外的小程式 `interview-transcriber`（Swift，`build.rs` 在 macOS 編譯，放在執行檔旁邊；App 打包時要放進去並簽章）。輸入關閉時一定要自己結束，沒收過聲音也一樣，主程式當掉也不能殘留。沒有模型要回 `NoModel`，和其他失敗分開。
+- `engine::apple()` 的文字要和 OpenWhy 上場版逐字相同（只正規化空白），包括它固定改的簡繁用字。用經歷卡、職缺修正術語不屬於這裡，由各 App 對 `Partial`、`Final` 的文字處理，`Engine::open` 不變。
+- 權限與麥克風（兩個 App 開場前的檢查畫面用）：
+```rust
+pub enum Device { Microphone, SystemSound }
+pub enum Access { Granted, Denied, NotAsked }       // 系統聲音在 Mac 分不出沒問過，回 Denied
+pub fn access(device: Device) -> Access;             // 只查，絕不跳出視窗
+pub fn ask(device: Device) -> Access;                // 會跳出系統視窗，只能在使用者按了按鈕之後呼叫；最多等 60 秒
+pub struct Microphone { pub id: String, pub name: String, pub is_default: bool }
+pub fn microphones() -> Vec<Microphone>;             // 不需要權限，也不開啟收音
+```
+  Windows 還沒做之前，`access` 回 `Denied`、`microphones` 回空的、`engine::apple` 不存在；其他都能編譯。
+
 ## 範圍
 `src/lib.rs`、`src/fake.rs`、`tests/contract.rs`、設定檔只由總控改；其餘屬於 `audio`。
 
