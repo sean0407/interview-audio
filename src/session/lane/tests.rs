@@ -524,6 +524,8 @@ fn late_words_are_missing_if_they_say_more_than_is_known() {
         // The same once more, if not quite as long.
         ("我叫", 9.0, 10.0, false),
         ("我叫", 9.0, 10.3, false),
+        // Short, right after it, and new.
+        ("好", 10.1, 10.4, true),
         // What the model makes of silence.
         ("。", 12.0, 13.0, false),
         (" ", 12.0, 13.0, false),
