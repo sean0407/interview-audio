@@ -727,7 +727,7 @@ impl Lane {
     fn see_to_old(&mut self) {
         let Some(old) = self.old.take() else { return };
         let missing = |h: &Heard| match h {
-            Heard::Final(text, span) => !text.trim().is_empty() && old.base + span.start >= old.known && old.base + span.start < old.to - EDGE,
+            Heard::Final(text, span) => text.chars().any(char::is_alphanumeric) && old.base + span.end > old.known + SAME && old.base + span.start < old.to - EDGE,
             h => matches!(h, Heard::Failed(_)),
         };
         match old.last.try_recv() {

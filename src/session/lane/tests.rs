@@ -513,6 +513,36 @@ fn silent_change(how: Finish) -> Side {
     side
 }
 
+/// What an old language says only at its end, when its words are known up to 10
+/// seconds and count up to 20: whether the caller misses any of it.
+#[test]
+fn late_words_are_missing_if_they_say_more_than_is_known() {
+    for (text, start, end, missing) in [
+        ("小明", 12.0, 13.0, true),
+        // It goes on where the caller got only the beginning.
+        ("我叫小明", 9.0, 11.0, true),
+        // The same once more, if not quite as long.
+        ("我叫", 9.0, 10.0, false),
+        ("我叫", 9.0, 10.3, false),
+        // What the model makes of silence.
+        ("。", 12.0, 13.0, false),
+        (" ", 12.0, 13.0, false),
+        ("7", 12.0, 13.0, true),
+        // The new language has that.
+        ("小明", 20.0, 21.0, false),
+    ] {
+        let mut side = Side::new(Speaker::Theirs, World::default());
+        let (tx, last) = channel();
+        let base = 5.0;
+        tx.send(vec![Heard::Final(text.into(), Span { start: start - base, end: end - base })]).unwrap();
+        lock(&side.sink.cut.sound).owed = 1;
+        side.lane.old = Some(Old { last, since: Instant::now(), base, known: 10.0, to: 20.0 });
+        side.lane.see_to_old();
+        assert!(side.lane.old.is_none());
+        assert_eq!(side.sink.cut.lost().is_some(), missing, "{text} {start}-{end}");
+    }
+}
+
 /// Chinese wrote down all until English took over: it owes nothing any more, even
 /// if it can't finish. Wherever that is, down to the sample.
 #[test]
