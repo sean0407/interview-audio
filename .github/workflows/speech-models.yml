@@ -1,5 +1,5 @@
-# Measures the engine for Windows and another speech model on the same made-up
-# speech, see bench/windows/README.md. Only by hand, or when the measuring
+# Measures the engine for Windows, as it is in an app, and another speech model on
+# the same made-up speech, see bench/windows/README.md. Only by hand, or when the measuring
 # changes on the branch it is made on. No secrets. The speech is gone after a
 # day.
 name: Speech models

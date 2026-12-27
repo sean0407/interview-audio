@@ -52,7 +52,7 @@
 - **發佈版要用乾淨的 `target` 編譯**（新的資料夾，或先 `cargo clean`）。
 - **App 的執行檔旁邊一定要有 `onnxruntime.dll` 與 `sherpa-onnx-c-api.dll`。**少了 `sherpa-onnx-c-api.dll`，App 完全開不起來，程式裡來不及顯示任何訊息；少了 `onnxruntime.dll`，可能用到 Windows 系統資料夾裡的另一版。所以要由安裝檔放好並檢查。
 - 模型的 `tokens.txt`、`encoder.int8.onnx`、`decoder.onnx`、`joiner.int8.onnx`（共 169 MB）放在執行檔旁的 `speech-model` 資料夾，或用 `engine::local_from(資料夾)`。函式庫不會下載。少檔回 `NoModel`。每次載入都核對 SHA-256，不符回 `Failed` 並說是哪個檔；雲端電腦上多花 0.13 秒（run 52159452481），所以不另外記「上次核對過」。
-- 模型在長時間沒人說話之後會漏掉開頭的字：靜音 25 秒後，46 段裡有 8 段漏掉開頭（run 52172482335）。引擎因此每 4 秒沒有字就重新開始，並重聽最後 2 秒。
+- 模型在長時間沒人說話之後會漏掉開頭的字：靜音 25 秒後，46 段裡有 8 段漏掉開頭（run 52172482335）。引擎因此每 4 秒沒有字就重新開始，並重聽最後 2 秒。同樣的檢查，沒有這個做法時 20 句漏掉 6 句的開頭（run 52181655264），有了之後 0 句（run 52179924250）。
 
 ## 限制
 
@@ -78,6 +78,7 @@ Rust 套件來自 crates.io，雜湊值與其他間接相依記在 `Cargo.lock`�
 |---|---|---|---|
 | `sherpa-onnx` 2.0.4 | 64,906 | Apache-2.0 | `94bbe65b8f630a618f47a4dd3a38719059723ea11a7500cb92348f76dc491b85` |
 | `sherpa-onnx-sys` 2.0.4 | 45,443 | Apache-2.0 | `1ee2ef90bb91b86238e1a5537c3bd054819019e4e6bb9bd0a8bb15f597348cd9` |
+| `sha2` 0.11.3（核對檔案） | 33,999 | MIT 或 Apache-2.0 | `820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c` |
 | `ferrous-opencc` 0.4.0（簡轉繁） | 1,278,624 | Apache-2.0 | `07be899468d0b66213a7fc459fc6ac32db79e397892792e73c8526e8863c7078` |
 | `ferrous-opencc-compiler` 0.4.0 | 4,351 | Apache-2.0 | `ca6f187e97dbb37fe1e0f047cd74bc6c2f0ac316de56f1b4d691e9154686d5a2` |
 
