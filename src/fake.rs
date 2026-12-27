@@ -16,20 +16,32 @@ use crate::{Engine, Heard, Hearing, Lang, Result, Span, Speaker, Why};
 
 const RATE: f64 = 48000.0;
 const THEIRS: f64 = 0.002;
+const THEIRS_LOUD: f64 = 0.02;
 const MINE: f64 = 0.2;
-/// Between the two.
-const LOUD: f32 = 0.05;
 
-/// `secs` of sound of one side, from the start of the timeline.
-pub fn voice(speaker: Speaker, secs: f64) -> Vec<f32> {
-    let level = if speaker == Speaker::Theirs { THEIRS } else { MINE };
+fn sound(level: f64, secs: f64) -> Vec<f32> {
     (0..(secs * RATE) as usize).map(|i| (level * (1.0 + i as f64 / RATE / 1000.0)) as f32).collect()
 }
 
-/// Which side a sample is of, and its time.
-fn read(v: f32) -> (Speaker, f64) {
-    let (speaker, level) = if v < LOUD { (Speaker::Theirs, THEIRS) } else { (Speaker::Mine, MINE) };
-    (speaker, (v as f64 / level - 1.0) * 1000.0)
+/// `secs` of sound of one side, from the start of the timeline.
+pub fn voice(speaker: Speaker, secs: f64) -> Vec<f32> {
+    sound(if speaker == Speaker::Theirs { THEIRS } else { MINE }, secs)
+}
+
+/// The [`voice`] of `Theirs`, loud enough for loudspeakers to be heard in a
+/// microphone.
+pub fn voice_loud(secs: f64) -> Vec<f32> {
+    sound(THEIRS_LOUD, secs)
+}
+
+/// Which side a sample is of, how loud that voice is, and its time.
+fn read(v: f32) -> (Speaker, f64, f64) {
+    let (speaker, level) = match v {
+        v if v < 0.01 => (Speaker::Theirs, THEIRS),
+        v if v < 0.05 => (Speaker::Theirs, THEIRS_LOUD),
+        _ => (Speaker::Mine, MINE),
+    };
+    (speaker, level, (v as f64 / level - 1.0) * 1000.0)
 }
 
 /// How one language's model behaves.
@@ -39,6 +51,8 @@ pub struct Model {
     pub ready_after: Duration,
     /// Says `Downloading` first.
     pub downloads: bool,
+    /// And again every so often until it is ready; zero: only once.
+    pub download_every: Duration,
     /// Says this instead of `Ready`.
     pub broken: Option<Why>,
     /// Which calls of `open` for this language fail, counting from 0.
@@ -96,6 +110,8 @@ pub struct Ear {
     pub from: f64,
     pub to: f64,
     pub samples: usize,
+    /// How many of them weren't silent.
+    pub sounding: usize,
     /// It got sound that isn't the [`voice`] of its side at that time, nor
     /// silence: scaled, filtered or moved.
     pub altered: bool,
@@ -186,7 +202,7 @@ impl Engine for Fake {
         }
         let mut state = lock(&self.state);
         let id = state.ears.len();
-        state.ears.push(Ear { lang, speaker: None, from: 0.0, to: 0.0, samples: 0, altered: false, finished: false, dropped: false });
+        state.ears.push(Ear { lang, speaker: None, from: 0.0, to: 0.0, samples: 0, sounding: 0, altered: false, finished: false, dropped: false });
         drop(state);
         Ok(Box::new(Listening {
             script: self.script.clone(),
@@ -196,8 +212,9 @@ impl Engine for Fake {
             id,
             lang,
             opened: Instant::now(),
-            told_download: false,
+            told_download: None,
             told_ready: false,
+            level: 0.0,
             done: vec![false; self.script.lines.len()],
         }))
     }
@@ -211,8 +228,11 @@ struct Listening {
     id: usize,
     lang: Lang,
     opened: Instant,
-    told_download: bool,
+    /// When it last said `Downloading`.
+    told_download: Option<Instant>,
     told_ready: bool,
+    /// How loud the voice of its side is.
+    level: f64,
     done: Vec<bool>,
 }
 
@@ -282,12 +302,13 @@ impl Hearing for Listening {
             if ear.speaker.is_none()
                 && let Some(i) = samples.iter().position(|v| *v > 0.0)
             {
-                let (speaker, t) = read(samples[i]);
+                let (speaker, level, t) = read(samples[i]);
                 ear.speaker = Some(speaker);
+                self.level = level;
                 ear.from = (t - (ear.samples + i) as f64 / RATE).max(0.0);
             }
-            if let Some(speaker) = ear.speaker {
-                let level = if speaker == Speaker::Theirs { THEIRS } else { MINE };
+            if ear.speaker.is_some() {
+                let level = self.level;
                 let start = ear.from + ear.samples as f64 / RATE;
                 ear.altered |= samples.iter().enumerate().any(|(i, v)| {
                     let meant = level * (1.0 + (start + i as f64 / RATE) / 1000.0);
@@ -295,6 +316,7 @@ impl Hearing for Listening {
                 });
             }
             ear.samples += samples.len();
+            ear.sounding += samples.iter().filter(|v| **v != 0.0).count();
             ear.to = ear.from + ear.samples as f64 / RATE;
         }
         let ear = self.ear();
@@ -307,8 +329,10 @@ impl Hearing for Listening {
     fn poll(&mut self) -> Vec<Heard> {
         arrive(&self.state, self.maker);
         let mut out = vec![];
-        if self.model.downloads && !self.told_download {
-            self.told_download = true;
+        let every = self.model.download_every;
+        let again = self.told_download.is_none_or(|t| !self.told_ready && !every.is_zero() && t.elapsed() >= every);
+        if self.model.downloads && again {
+            self.told_download = Some(Instant::now());
             out.push(Heard::Downloading);
         }
         if !self.told_ready && self.opened.elapsed() >= self.model.ready_after {

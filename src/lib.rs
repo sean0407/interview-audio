@@ -12,7 +12,7 @@ pub use anyhow::Result;
 
 /// The engines that turn sound into text. `apple()` comes with W1.
 pub mod engine {
-    pub use crate::fake::{Ear, Fake, Line, Model, Script, What, fake, voice};
+    pub use crate::fake::{Ear, Fake, Line, Model, Script, What, fake, voice, voice_loud};
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
