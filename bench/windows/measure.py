@@ -5,7 +5,8 @@ needs, what it found and what that is worth is in README.md.
   measure.py say    OUT                the same with the voices of a Mac
   measure.py hear   KIND MODEL OUT TO  KIND: x-asr or qwen; TO: a .tsv
   measure.py report OUT TO...          each TO, for what is in OUT
-  measure.py score  OUT BASE TO        TO against BASE, for the same sounds
+  measure.py score  OUT BASE TO [BUT]  TO against BASE, for the same sounds;
+                                       BUT: terms to leave out, "m01:RAG,p02:x"
   measure.py check                     the counting itself; needs nothing
 
 list.tsv has: wav, language, clip, where the speech starts and ends (seconds),
@@ -22,6 +23,7 @@ RATE = 48000
 # Voices of kokoro-multi-lang-v1_1: 0-2 speak English, the others Chinese.
 VOICES = {"zh-TW": [5, 30, 60, 90], "en-US": [0, 1, 2]}
 LOUD = 0.01
+ALLOWED = 5
 PAUSE = 0.6  # So much silence ends a sentence.
 # Its lexicon may lack these, and it leaves out what that lacks.
 SPOKEN = {
@@ -330,20 +332,28 @@ def before_taiwan(out, path):
     print(f"tokens wrong if all is in simplified characters: {100 * wrong / total:.1f}%  ")
 
 
-def score(out, base, to):
-    old, new = judge(out, base), judge(out, to)
+def score(out, base, to, but=""):
+    but = {tuple(b.split(":", 1)) for b in but.split(",") if b}
+    old, new = judge(out, base, but), judge(out, to, but)
     # How much of the difference is luck: the same with other picks of clips.
     # All voices of one text go together, as they fail together.
     groups = {}
     for w in new:
         groups.setdefault(w.rsplit("-", 1)[0], []).append(w)
-    dice, names, by_luck = random.Random(1), list(groups), []
-    diff = lambda wavs: rate([new[w] for w in wavs], 0, 1) - rate([old[w] for w in wavs], 0, 1)
-    for _ in range(2000):
-        by_luck.append(diff([w for g in dice.choices(names, k=len(names)) for w in groups[g]]))
-    by_luck.sort()
-    print(f"terms against base: {diff(list(new)):+.1f} points (95%: {by_luck[49]:+.1f} to {by_luck[1949]:+.1f})")
-    return diff(list(new))
+    for kind in ("plain", "mixed", "en", ""):
+        dice, names, by_luck = random.Random(1), [g for g in groups if g.startswith(kind)], []
+        diff = lambda gs: (lambda wavs: rate([new[w] for w in wavs], 0, 1) - rate([old[w] for w in wavs], 0, 1))([w for g in gs for w in groups[g]])
+        for _ in range(2000):
+            by_luck.append(diff(dice.choices(names, k=len(names))))
+        by_luck.sort()
+        low, high, found = by_luck[49], by_luck[1949], diff(names)
+        print(f"{kind or 'all'}, terms against base: {found:+.1f} points (95%: {low:+.1f} to {high:+.1f}): {verdict(low, high)}")
+    return found
+
+
+def verdict(low, high):
+    """Whether it is at most ALLOWED points worse than the base."""
+    return "good enough" if low >= -ALLOWED else "worse than allowed" if high < -ALLOWED else "can't tell"
 
 
 def check():
@@ -368,6 +378,8 @@ def check():
         good, bad = (score(d, d / "good.tsv", d / f"{n}.tsv") for n in ("good", "deaf"))
         assert (good, bad) == (0, -100)
         assert -100 < score(d, d / "good.tsv", d / "poor.tsv") < 0
+        assert score(d, d / "good.tsv", d / "poor.tsv", ",".join(f"{c[0]}:{t}" for c in clips for t in c[3].split(",") if re.search("[A-Za-z]", t))) == 0
+        assert [verdict(*r) for r in ((-5, 9), (-9, -5.1), (-9, 0))] == ["good enough", "worse than allowed", "can't tell"]
         # What wasn't said doesn't count.
         write(d / "list.tsv", [(w, c[1], c[0], 0.5, 2, "kubernetes") for w, c in wavs])
         assert sum(r[1] for r in judge(d, d / "good.tsv").values()) == sum(r[1] for r in judge(d, d / "poor.tsv").values()) == sum(len(c[3].split(",")) - ("Kubernetes" in c[3]) for _, c in wavs)

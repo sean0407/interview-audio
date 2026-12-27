@@ -1,6 +1,6 @@
 # Measures speech models on Windows, see bench/windows/README.md. Only by hand,
 # or when the measuring changes on the branch it is made on. No secrets. The
-# speech is made up on the spot and gone with the computer.
+# speech is made up on the spot; what is kept of it is gone after a day.
 name: Speech models
 on:
   workflow_dispatch:
@@ -56,3 +56,15 @@ jobs:
       - run: python bench/windows/measure.py hear qwen "$QWEN" sounds qwen.tsv | tee -a "$GITHUB_STEP_SUMMARY"
       - run: python bench/windows/measure.py report sounds x-asr.tsv qwen.tsv | tee -a "$GITHUB_STEP_SUMMARY"
       - run: cat sounds/list.tsv x-asr.tsv qwen.tsv
+      # For a Mac to write down the very same sounds.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sounds
+          path: |
+            sounds/*.wav
+            sounds/list.tsv
+            x-asr.tsv
+            qwen.tsv
+          retention-days: 1
+          compression-level: 9
+          if-no-files-found: error
