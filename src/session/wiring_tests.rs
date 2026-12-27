@@ -349,17 +349,15 @@ fn a_capture_that_goes_away_loses_both() {
     assert_eq!(got.last(), Some(&Event::Stopped));
 }
 
-/// `open` returns once `go` says so: how many were asked for before it, and
-/// whether the session, once there is one, was stopped.
-struct Gated<F>(Arc<Fake>, AtomicUsize, Arc<OnceLock<Arc<Shared>>>, F);
+/// `open` returns once the last one says so, by how many were asked for before.
+struct Gated<F>(Arc<Fake>, AtomicUsize, F);
 
-impl<F: Fn(usize, bool) -> Option<bool> + Send + Sync> Engine for Gated<F> {
+impl<F: Fn(usize) -> Option<bool> + Send + Sync> Engine for Gated<F> {
     /// None: not yet; false: it fails.
     fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {
         let (nth, t) = (self.1.fetch_add(1, SeqCst), Instant::now());
         while t.elapsed() < FOREVER {
-            let stopped = self.2.get().is_some_and(|s| s.ending.get().is_some());
-            match (self.3)(nth, stopped) {
+            match (self.2)(nth) {
                 Some(true) => return self.0.open(lang),
                 Some(false) => bail!("no such model"),
                 None => sleep(Duration::from_millis(5)),
@@ -379,7 +377,7 @@ fn a_device_that_goes_away_during_start_counts_as_missing() {
         let g = gone.clone();
         let words = vec![says(Speaker::Mine, f64::INFINITY, "還有最後一句話")];
         // Both open only after that.
-        let e = Arc::new(Gated(engine(words), AtomicUsize::new(0), Arc::default(), move |_, _| g.load(SeqCst).then_some(true)));
+        let e = Arc::new(Gated(engine(words), AtomicUsize::new(0), move |_| g.load(SeqCst).then_some(true)));
         let (d2, e2) = (d.clone(), e.clone());
         let goes = std::thread::spawn(move || {
             while e2.1.load(SeqCst) < 2 {
@@ -417,8 +415,16 @@ fn without_engines_it_stops_listening() {
     let got = until(&s, |g| lost(g).len() == 2);
     assert!(lost(&got).iter().all(|l| l.1 == Why::NoModel), "{got:?}");
     // It finds out when it has something for them.
-    d.play(75..80, &BOTH);
-    ended(&d.state);
+    // `Lost` is said shortly before the side is gone: like a device, it goes on.
+    let t = Instant::now();
+    for i in 75.. {
+        if !lock(&d.state.ended).is_empty() {
+            break;
+        }
+        assert!(t.elapsed() < FOREVER, "it never stops listening");
+        d.play(i..i + 1, &BOTH);
+        sleep(Duration::from_millis(5));
+    }
     s.stop();
 }
 
@@ -702,18 +708,12 @@ fn a_computer_that_stalls_loses_nothing_that_was_there() {
 /// it is stopped. It then opens or it fails.
 fn stopped_while_opening(opens: bool) -> Vec<Event> {
     let last = |speaker, text: &str| Line { speaker, lang: Lang::ZhTw, at: f64::INFINITY, what: What::Final(text.into(), Span { start: 0.0, end: 0.4 }) };
-    let its = Arc::new(OnceLock::new());
     let words = vec![last(Speaker::Theirs, "請自我介紹"), last(Speaker::Mine, "好我叫小明")];
-    let since = OnceLock::new();
-    let e = Gated(engine(words), AtomicUsize::new(0), its.clone(), move |nth, stopped| match (nth, stopped) {
-        (0, _) => Some(true),
-        (_, false) => None,
-        // The side has seen the end of its sound.
-        (_, true) => (since.get_or_init(Instant::now).elapsed() > Duration::from_millis(300)).then_some(opens),
-    });
-    let (s, d) = clocked_with(CALL, Arc::new(e), vec![]);
-    let s = s.unwrap();
-    let _ = its.set(s.shared.clone());
+    let d = Arc::new(Clocked::new(vec![]));
+    let state = d.state.clone();
+    // The sound of every side has ended once the devices are let go.
+    let e = Gated(engine(words), AtomicUsize::new(0), move |nth| if nth == 0 { Some(true) } else { (!lock(&state.ended).is_empty()).then_some(opens) });
+    let s = Session::listen(CALL, Lang::ZhTw, Arc::new(e), d.clone()).unwrap();
     d.play(0..50, &BOTH);
     s.stop()
 }
@@ -746,7 +746,7 @@ fn a_side_that_never_opens_after_it_stops_is_lost() {
     let returned = Arc::new(AtomicBool::new(false));
     let r = returned.clone();
     let fake = engine(vec![says(Speaker::Theirs, f64::INFINITY, "請自我介紹"), says(Speaker::Mine, f64::INFINITY, "好我叫小明")]);
-    let e = Gated(fake.clone(), AtomicUsize::new(0), Arc::default(), move |nth, _| (nth == 0 || r.load(SeqCst)).then_some(true));
+    let e = Gated(fake.clone(), AtomicUsize::new(0), move |nth| (nth == 0 || r.load(SeqCst)).then_some(true));
     let (s, d) = clocked_with(CALL, Arc::new(e), vec![]);
     let s = s.unwrap();
     let shared = s.shared.clone();
@@ -776,7 +776,7 @@ fn what_waits_to_be_compared_goes_on_while_a_language_opens() {
     let fails = Line { speaker: Speaker::Mine, lang: Lang::ZhTw, at: 1.02, what: What::Fail(Why::Failed("on purpose".into())) };
     let fake = engine(vec![says(Speaker::Mine, 1.0, "這是我的最後一句話"), fails]);
     // The two for Chinese open, those for English don't.
-    let e = Gated(fake.clone(), AtomicUsize::new(0), Arc::default(), |nth, _| (nth < 2).then_some(true));
+    let e = Gated(fake.clone(), AtomicUsize::new(0), |nth| (nth < 2).then_some(true));
     let (s, d) = clocked_with(CALL, Arc::new(e), vec![]);
     let s = s.unwrap();
     until(&s, |g| g.iter().filter(|e| matches!(e, Event::Ready(_))).count() == 2);

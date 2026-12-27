@@ -15,5 +15,5 @@ jobs:
       - shell: bash
         run: |
           cargo test --locked --test probe -- --nocapture 2>&1 | grep PROBE
-          for i in 1 2 3; do echo "=== all $i"; cargo test --locked --lib -- --nocapture > all.log 2>&1 || true; grep -E "PROBE|FAILED|^[0-9.]+m?s|test result" all.log | grep -v loop || true; done
-          for i in 1 2 3; do echo "=== at most 3 threads $i"; cargo test --locked --lib -- --test-threads=3 --nocapture > all.log 2>&1 || true; grep -E "PROBE|FAILED|^[0-9.]+m?s|test result" all.log | grep -v loop || true; done
+          for i in 1 2 3 4 5 6 7 8; do echo "=== all $i"; cargo test --locked --lib -- --nocapture > all.log 2>&1 || true; grep -E "PROBE|FAILED|^[0-9.]+m?s|test result|never" all.log | grep -v loop || true; done
+          cargo test --locked

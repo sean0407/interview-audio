@@ -22,3 +22,8 @@ objc2-core-graphics = "0.3"
 objc2-core-media = { version = "0.3", features = ["dispatch2", "block2", "objc2-core-audio-types"] }
 objc2-foundation = "0.3"
 objc2-screen-capture-kit = { version = "0.3", features = ["block2", "dispatch2", "objc2-core-media", "objc2-core-graphics", "objc2-core-foundation"] }
+
+# Tests with minutes of sound calculate much: slow, they keep every processor
+# busy, and on Windows a new thread then waits seconds for its first turn.
+[profile.test]
+opt-level = 1

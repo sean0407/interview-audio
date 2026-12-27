@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use super::{Probe, Cut, LAST_WORDS, QUEUE, RATE, Shared, TICK, Words, lock, spawn, too_slow};
+use super::{Cut, LAST_WORDS, Probe, QUEUE, RATE, Shared, TICK, Words, lock, spawn, too_long, too_slow};
 use crate::{Engine, Event, Heard, Hearing, Lang, Result, Span, Speaker, Why};
 
 /// Seconds that are heard again in a new language, and that a `Hearing` takes
@@ -73,10 +73,6 @@ struct Ear {
 
 fn crashed() -> Why {
     Why::Failed("the transcriber crashed".into())
-}
-
-fn too_long() -> Why {
-    Why::Failed("the transcriber took too long to load".into())
 }
 
 fn failed(e: anyhow::Error) -> Why {
@@ -532,6 +528,7 @@ impl Lane {
                 Ok(Err(e)) => return Err(failed(e)),
                 Ok(Ok(h)) => {
                     Probe::of(&self.shared).at(&format!("{:?} lane sees it open", self.speaker));
+                    let _ = self.cut.opened.set(());
                     // With its device gone it is no use to `start`.
                     if self.cut.get().is_none()
                         && let Some(opened) = self.opened.take()
@@ -723,19 +720,16 @@ impl Lane {
                     Err(TryRecvError::Empty) => continue,
                     Err(TryRecvError::Disconnected) => Stage::Broken(crashed()),
                     Ok(Err(e)) => Stage::Broken(failed(e)),
-                    Ok(Ok(h)) => Stage::Loading(Ear::new(h)),
+                    Ok(Ok(h)) => {
+                        let _ = self.cut.opened.set(());
+                        Stage::Loading(Ear::new(h))
+                    }
                 };
             }
             let open = coming.iter().any(|c| matches!(c.stage, Stage::Loading(_) | Stage::CatchingUp(..)));
             let opening = coming.iter().any(|c| matches!(c.stage, Stage::Opening(_)));
-            if open || !opening {
-                return;
-            }
-            if self.too_late(since) {
-                // With only its device gone, that is why.
-                if self.shared.ending.get().is_some() {
-                    coming.iter_mut().filter(|c| matches!(c.stage, Stage::Opening(_))).for_each(|c| c.stage = Stage::Broken(too_long()));
-                }
+            // One that is still opening when it is too late: `close` says so.
+            if open || !opening || self.too_late(since) {
                 return;
             }
             self.release(false);
