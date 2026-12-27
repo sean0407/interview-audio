@@ -1,7 +1,7 @@
 //! From what the devices hand over to one stream of 48 kHz mono a side, all on
 //! one timeline. Nothing here knows a device or an operating system: that is in
-//! `mac`, which reads the system's buffers with [`decode`] and sends them on as
-//! [`Caught`].
+//! `mac` and `win`, which read the system's buffers with [`decode`] and send
+//! them on as [`Caught`].
 //!
 //! Times are seconds on the computer's own clock (the host clock on a Mac), the
 //! same for all devices. A device's own clock may run a little fast or slow:
@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use crate::{Result, Why};
 
+pub(crate) mod kept;
 #[cfg(test)]
 mod tests;
 
@@ -39,7 +40,7 @@ const SLIP: f64 = 0.0005;
 /// Seconds over which the unevenness of the packets' times is evened out.
 const EVEN: f64 = 2.0;
 /// Any other rate is a mistake.
-const RATES: std::ops::RangeInclusive<f64> = 4000.0..=768000.0;
+pub(crate) const RATES: std::ops::RangeInclusive<f64> = 4000.0..=768000.0;
 /// How often `run` looks whether it is to end.
 const TICK: Duration = Duration::from_millis(10);
 /// Packets that `run` takes before it hands on what is ready.

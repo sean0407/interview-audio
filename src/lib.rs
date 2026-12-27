@@ -1,7 +1,7 @@
 //! Sound capture, who is speaking, and speech to text on this computer. The
 //! agreed interfaces are in CONTRACT.md; sound stays in memory only.
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Only macOS has devices so far.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // Only these have devices.
 mod capture;
 mod fake;
 #[cfg(all(windows, feature = "local"))]
@@ -11,6 +11,8 @@ mod mac;
 #[cfg(any(test, all(windows, feature = "local")))]
 mod sentences;
 mod session;
+#[cfg(any(test, windows))]
+mod win;
 #[cfg(all(windows, feature = "local"))]
 mod x_asr;
 #[cfg(test)]
@@ -91,7 +93,8 @@ pub enum Why {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
     Microphone,
-    /// What the computer plays. On a Mac it is part of recording the screen.
+    /// What the computer plays. On a Mac it is part of recording the screen;
+    /// on Windows it needs no permission.
     SystemSound,
 }
 
@@ -107,7 +110,9 @@ pub enum Access {
 pub fn access(device: Device) -> Access {
     #[cfg(target_os = "macos")]
     return mac::access(device);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return win::access(device);
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = device;
         Access::Denied
@@ -115,15 +120,23 @@ pub fn access(device: Device) -> Access {
 }
 
 /// Makes the system ask the person, if it hasn't been decided yet: only after
-/// they pressed a button for it, and not on the thread of the windows, as it
-/// waits for the answer, 60 seconds at most. For the Mac's sound macOS doesn't
+/// they pressed a button for it.
+///
+/// On Windows call it on the thread of the windows (Microsoft's rule for
+/// `RequestAccessAsync`). It never waits there, but returns at once, mostly
+/// `NotAsked`: look with [`access`] later, once or twice a second.
+///
+/// On a Mac don't call it on that thread, as it waits for the answer, 60
+/// seconds at most. For the Mac's sound macOS doesn't
 /// tell the answer, so this returns at once: look with [`access`] later; it may
 /// count only once the app is started again. For the microphone a Mac app needs
 /// `NSMicrophoneUsageDescription` in its Info.plist, or macOS ends it.
 pub fn ask(device: Device) -> Access {
     #[cfg(target_os = "macos")]
     return mac::ask(device);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return win::ask(device);
+    #[cfg(not(any(target_os = "macos", windows)))]
     access(device)
 }
 
@@ -140,7 +153,9 @@ pub struct Microphone {
 pub fn microphones() -> Vec<Microphone> {
     #[cfg(target_os = "macos")]
     return mac::microphones();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return win::microphones();
+    #[cfg(not(any(target_os = "macos", windows)))]
     vec![]
 }
 

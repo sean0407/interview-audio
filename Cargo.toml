@@ -15,6 +15,18 @@ local = ["dep:sherpa-onnx", "dep:sherpa-onnx-sys", "dep:ferrous-opencc", "dep:sh
 anyhow = "1"
 
 [target.'cfg(windows)'.dependencies]
+# Microsoft's own. The same version as OpenIV.
+windows = { version = "=0.62.2", features = [
+    "Security_Authorization_AppCapabilityAccess",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Performance",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
 ferrous-opencc = { version = "=0.4.0", default-features = false, features = ["s2t-conversion"], optional = true }
 sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["shared"], optional = true }
 # Not used itself: with it build.rs runs after its build, whose library it checks.
