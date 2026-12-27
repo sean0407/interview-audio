@@ -268,7 +268,12 @@ fn without_the_model_it_says_so() {
 fn with_a_broken_model_it_fails_and_the_app_lives() {
     for f in ["tokens.txt", "encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx"] {
         let whole = std::fs::read(folder("SPEECH_MODEL").join(f)).unwrap();
-        for (i, broken) in [&whole[..whole.len() / 2], &b"nothing like it"[..], &[]].into_iter().enumerate() {
+        let zeros = vec![0; whole.len()];
+        for (i, broken) in [&whole[..whole.len() / 2], &b"nothing like it"[..], &[], &zeros].into_iter().enumerate() {
+            // The one thing only its size tells: a list of tokens as long.
+            if f == "tokens.txt" && i == 3 {
+                continue;
+            }
             println!("{f} {i}");
             let why = fails(copy(&format!("broken {f} {i}"), f, Some(broken)));
             assert!(matches!(why, Why::Failed(_)), "{f} {i}: {why:?}");

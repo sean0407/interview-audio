@@ -13,8 +13,12 @@ use crate::local::{Local, Model, Stream, Words};
 use crate::{Engine, Lang, Result, Span, Why};
 
 const RATE: i32 = 48000;
-/// So many seconds without a word end a sentence that has no full stop.
-const PAUSE: f32 = 1.0;
+/// The model's files and their sizes. sherpa-onnx takes half a list of tokens
+/// for a whole one, and may end the app over others.
+const FILES: [(&str, u64); 4] = [("tokens.txt", 58806), ("encoder.int8.onnx", 155278641), ("decoder.onnx", 11309084), ("joiner.int8.onnx", 2581422)];
+/// So many seconds without a word end a sentence that has no full stop. The
+/// microphone's sentences then wait another second for the echo.
+const PAUSE: f32 = 0.7;
 /// Talk without any pause or full stop is cut after so many seconds.
 const LONGEST: f32 = 30.0;
 /// The model writes a word down only once it has heard a bit more.
@@ -37,16 +41,20 @@ pub fn local_from(folder: impl Into<PathBuf>) -> Arc<dyn Engine> {
 }
 
 fn load(folder: &Path) -> Result<Arc<dyn Model>, Why> {
-    let file = |name: &str| {
+    let whole = || Why::Failed(format!("the speech model in {} is incomplete, or another one", folder.display()));
+    let mut paths = vec![];
+    for (name, size) in FILES {
         let path = folder.join(name);
+        let there = std::fs::metadata(&path).ok().filter(|m| m.is_file()).ok_or(Why::NoModel)?;
+        if there.len() != size {
+            return Err(whole());
+        }
         // sherpa-onnx takes UTF-8.
-        if path.is_file() { path.to_str().map(|p| Some(p.to_string())).ok_or_else(|| Why::Failed("the speech model's folder has a name that can't be read".into())) } else { Err(Why::NoModel) }
-    };
+        paths.push(Some(path.to_str().ok_or_else(|| Why::Failed("the speech model's folder has a name that can't be read".into()))?.to_string()));
+    }
     let mut c = OnlineRecognizerConfig::default();
-    c.model_config.transducer.encoder = file("encoder.int8.onnx")?;
-    c.model_config.transducer.decoder = file("decoder.onnx")?;
-    c.model_config.transducer.joiner = file("joiner.int8.onnx")?;
-    c.model_config.tokens = file("tokens.txt")?;
+    let m = &mut c.model_config;
+    [m.tokens, m.transducer.encoder, m.transducer.decoder, m.transducer.joiner] = paths.try_into().map_err(|_| whole())?;
     c.model_config.num_threads = 2;
     // What it has written it never takes back: `Talk` relies on it.
     c.decoding_method = Some("greedy_search".into());
@@ -54,7 +62,7 @@ fn load(folder: &Path) -> Result<Arc<dyn Model>, Why> {
     c.rule1_min_trailing_silence = 2.4;
     c.rule2_min_trailing_silence = PAUSE;
     c.rule3_min_utterance_length = LONGEST;
-    let model = OnlineRecognizer::create(&c).ok_or_else(|| Why::Failed("the speech model can't be read".into()))?;
+    let model = OnlineRecognizer::create(&c).ok_or_else(whole)?;
     // It writes the characters of mainland China.
     let taiwan = OpenCC::from_config(BuiltinConfig::S2twp).map_err(|e| Why::Failed(format!("the characters of Taiwan: {e}")))?;
     Ok(Arc::new(XAsr(Arc::new(Loaded { model, taiwan }))))
