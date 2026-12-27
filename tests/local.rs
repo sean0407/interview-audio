@@ -1,6 +1,6 @@
 //! src/local.rs with made-up models, one for each kind there is: one that
 //! writes while it hears, and one that only takes whole sentences. No model,
-//! no download. Once `lib.rs` has the engine this uses that one instead.
+//! no download, on any computer. The real one is in tests/x_asr.rs.
 
 mod hearing;
 #[path = "../src/local.rs"]

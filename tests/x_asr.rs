@@ -1,0 +1,287 @@
+//! The real speech model on Windows: what any engine has to do, and what it
+//! writes. Needs its folder (SPEECH_MODEL) and the sounds that
+//! `bench/windows/measure.py make` speaks (SPEECH_SOUNDS); the workflow "Local
+//! engine" makes both. No microphone.
+
+#![cfg(all(windows, feature = "local"))]
+
+mod hearing;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use hearing::{hearing_contract, hearing_keeps_a_backlog};
+use interview_audio::engine::local_from;
+use interview_audio::{Engine, Event, Heard, Input, Lang, Session, Span, Speaker, Why};
+
+const ZH: Lang = Lang::ZhTw;
+const EN: Lang = Lang::EnUs;
+const THEIRS: Speaker = Speaker::Theirs;
+const MINE: Speaker = Speaker::Mine;
+const RATE: usize = 48000;
+const PATIENCE: Duration = Duration::from_secs(60);
+
+fn folder(name: &str) -> PathBuf {
+    let f = PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set; see the top of this file")));
+    assert!(f.is_dir(), "{name}: no folder {}", f.display());
+    f
+}
+
+/// One for all tests: it takes seconds to load, and an app has one too.
+fn x_asr() -> Arc<dyn Engine> {
+    static ONE: OnceLock<Arc<dyn Engine>> = OnceLock::new();
+    ONE.get_or_init(|| local_from(folder("SPEECH_MODEL"))).clone()
+}
+
+struct Clip {
+    samples: Vec<f32>,
+    start: f64,
+    end: f64,
+}
+
+/// A clip of clips.tsv in the first voice there is: speech, then 3 seconds of
+/// silence.
+fn clip(name: &str) -> Clip {
+    let sounds = folder("SPEECH_SOUNDS");
+    let list = std::fs::read_to_string(sounds.join("list.tsv")).unwrap();
+    let row: Vec<&str> = list.lines().map(|l| l.split('\t').collect::<Vec<_>>()).find(|r| r[2] == name).expect("in list.tsv");
+    let b = std::fs::read(sounds.join(row[0])).unwrap();
+    assert!(&b[36..40] == b"data" && b[24..28] == 48000u32.to_le_bytes());
+    let samples = b[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+    Clip { samples, start: row[3].parse().unwrap(), end: row[4].parse().unwrap() }
+}
+
+fn silence(secs: usize) -> Vec<f32> {
+    vec![0.0; secs * RATE]
+}
+
+fn finals(got: &[Event], of: Speaker) -> Vec<(String, Span)> {
+    got.iter().filter_map(|e| if let Event::Final { speaker, text, span } = e { (*speaker == of).then(|| (text.clone(), *span)) } else { None }).collect()
+}
+
+/// Only letters, small: what is a word and what a space isn't the point here.
+fn plain(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn all(of: &[(String, Span)]) -> String {
+    plain(&of.iter().map(|f| f.0.as_str()).collect::<String>())
+}
+
+fn none_lost(got: &[Event]) {
+    let bad: Vec<_> = got.iter().filter(|e| matches!(e, Event::Lost { .. } | Event::LangFailed { .. })).collect();
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// Events until `done`, each with when it came.
+fn until(s: &Session, got: &mut Vec<Event>, what: &str, done: impl Fn(&[Event]) -> bool) {
+    let t = Instant::now();
+    while !done(got) {
+        assert!(t.elapsed() < PATIENCE, "never {what}: {got:?}");
+        got.extend(s.events().recv_timeout(Duration::from_millis(50)));
+    }
+}
+
+fn both(got: &[Event], is: impl Fn(&Event) -> Option<Speaker>) -> bool {
+    [THEIRS, MINE].iter().all(|w| got.iter().any(|e| is(e) == Some(*w)))
+}
+
+fn ready(e: &Event) -> Option<Speaker> {
+    if let Event::Ready(s) = e { Some(*s) } else { None }
+}
+
+// ---- what any engine has to do ----
+
+#[test]
+fn it_does_what_any_engine_has_to() {
+    hearing_contract(x_asr());
+}
+
+fn backlog(lang: Lang, name: &str) {
+    let mut ten = clip(name).samples;
+    ten.resize(10 * RATE, 0.0);
+    hearing_keeps_a_backlog(x_asr(), lang, &ten.repeat(12));
+}
+
+#[test]
+fn two_minutes_at_once_are_all_written_down_in_chinese() {
+    backlog(ZH, "plain1");
+}
+
+#[test]
+fn two_minutes_at_once_are_all_written_down_in_english() {
+    backlog(EN, "en1");
+}
+
+#[test]
+fn no_words_out_of_silence_or_noise() {
+    let mut x = 1u32;
+    let noise: Vec<f32> = (0..10 * RATE)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x as i32 as f32 / i32::MAX as f32) * 0.003
+        })
+        .collect();
+    let s = Session::start(Input::Samples { theirs: noise, mine: silence(10), realtime: false }, ZH, x_asr()).expect("start");
+    let mut got = vec![];
+    until(&s, &mut got, "ready", |got| both(got, ready));
+    std::thread::sleep(Duration::from_secs(5));
+    got.extend(s.stop());
+    assert!(!got.iter().any(|e| matches!(e, Event::Final { .. })), "words out of nothing: {got:?}");
+    none_lost(&got);
+}
+
+// ---- what it writes ----
+
+#[test]
+fn both_sides_as_they_speak() {
+    let (zh, en) = (clip("mixed1"), clip("en1"));
+    let (zh_end, en_end) = (zh.end, en.end);
+    let mut theirs = zh.samples;
+    theirs.extend(silence(3));
+    // Loaded before: how long after the talk the words come is measured here.
+    drop(x_asr().open(ZH).map(|h| h.finish()));
+    let s = Session::start(Input::Samples { theirs, mine: en.samples, realtime: true }, ZH, x_asr()).expect("start");
+    let (start, mut got, mut last) = (Instant::now(), vec![], [0.0f64; 2]);
+    while start.elapsed() < Duration::from_secs_f64(zh_end.max(en_end) + 4.0) {
+        if let Ok(e) = s.events().recv_timeout(Duration::from_millis(20)) {
+            if let Event::Final { speaker, .. } = &e {
+                last[(*speaker == MINE) as usize] = start.elapsed().as_secs_f64();
+            }
+            got.push(e);
+        }
+    }
+    let late = [last[0] - zh_end, last[1] - en_end];
+    println!("last sentence settled {late:?} seconds after the talk");
+    let spoken = [finals(&got, THEIRS), finals(&got, MINE)];
+    println!("{spoken:#?}");
+    got.extend(s.stop());
+    none_lost(&got);
+    assert!(late.iter().all(|l| *l < 3.0), "settled {late:?} seconds after the talk");
+    for (side, begin, end) in [(&spoken[0], zh.start, zh_end), (&spoken[1], en.start, en_end)] {
+        assert!(!side.is_empty());
+        let (first, last) = (side[0].1, side.last().unwrap().1);
+        assert!((first.start - begin).abs() < 0.8 && (last.end - end).abs() < 0.8, "talk from {begin} to {end}, written as from {} to {}", first.start, last.end);
+        assert!(side.iter().all(|f| f.1.start <= f.1.end) && side.windows(2).all(|w| w[0].1.end <= w[1].1.start + 0.3), "{side:?}");
+    }
+    // The writing of Taiwan, and nothing from the other side.
+    let zh = all(&spoken[0]);
+    assert!(!zh.chars().any(|c| "这个们说简网库过为时对请问后资数据".contains(c) && !"個們說簡網庫過為時對請問後資數據".contains(c)), "{zh}");
+    assert!(zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) && !all(&spoken[1]).chars().any(|c| c > '\u{2e80}'), "{spoken:?}");
+}
+
+#[test]
+fn finish_gives_the_last_words() {
+    for (lang, name) in [(EN, "en1"), (ZH, "plain1")] {
+        let c = clip(name);
+        // All of it, in peace, to compare with.
+        let hear = |samples: &[f32]| {
+            let mut h = x_asr().open(lang).expect("open");
+            samples.chunks(4800).for_each(|s| h.push(s).expect("push"));
+            plain(&h.finish().iter().filter_map(|h| if let Heard::Final(t, _) = h { Some(t.as_str()) } else { None }).collect::<String>())
+        };
+        let (whole, cut) = (hear(&c.samples), hear(&c.samples[..((c.end + 0.05) * RATE as f64) as usize]));
+        assert!(whole.chars().count() > 5, "{whole}");
+        let end: String = whole.chars().skip(whole.chars().count() - 3).collect();
+        assert!(cut.ends_with(&end), "{cut:?} instead of {whole:?}");
+    }
+}
+
+#[test]
+fn talk_without_a_pause_is_settled_on_the_way() {
+    let c = clip("plain1");
+    let talk = c.samples[(c.start * RATE as f64) as usize..(c.end * RATE as f64) as usize].to_vec();
+    let times = 90 * RATE / talk.len() + 1;
+    let mut h = x_asr().open(ZH).expect("open");
+    for s in talk.repeat(times).chunks(10 * RATE) {
+        h.push(s).expect("push");
+    }
+    let (mut heard, t) = (vec![], Instant::now());
+    while t.elapsed() < Duration::from_secs(60) && !heard.iter().any(|h| matches!(h, Heard::Final(_, s) if s.end > 60.0)) {
+        heard.extend(h.poll());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    heard.extend(h.finish());
+    let spans: Vec<Span> = heard.iter().filter_map(|h| if let Heard::Final(_, s) = h { Some(*s) } else { None }).collect();
+    assert!(spans.iter().any(|s| s.end > 60.0) && spans.iter().all(|s| s.end - s.start < 32.0), "{spans:?}");
+}
+
+#[test]
+fn it_changes_to_the_language_that_is_spoken() {
+    let c = clip("en1");
+    let mut theirs = c.samples.clone();
+    theirs.extend(&c.samples);
+    let s = Session::start(Input::Samples { theirs, mine: silence(1), realtime: true }, ZH, x_asr()).expect("start");
+    let mut got = vec![];
+    until(&s, &mut got, "ready", |got| both(got, ready));
+    s.set_lang(EN);
+    until(&s, &mut got, "changed", |got| both(got, |e| if let Event::Lang { speaker, lang: EN, .. } = e { Some(*speaker) } else { None }));
+    let second = c.samples.len() as f64 / RATE as f64 + c.end - 0.8;
+    until(&s, &mut got, "to the end", |got| finals(got, THEIRS).iter().any(|f| f.1.end > second));
+    got.extend(s.stop());
+    none_lost(&got);
+}
+
+// ---- without a model that works ----
+
+/// The model's folder, but for one file.
+fn copy(name: &str, but: &str, instead: Option<&[u8]>) -> PathBuf {
+    let to = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&to).unwrap();
+    for f in ["tokens.txt", "encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx"] {
+        if f != but {
+            std::fs::copy(folder("SPEECH_MODEL").join(f), to.join(f)).unwrap();
+        } else if let Some(b) = instead {
+            std::fs::write(to.join(f), b).unwrap();
+        }
+    }
+    to
+}
+
+fn fails(folder: PathBuf) -> Why {
+    let mut h = local_from(folder).open(ZH).expect("open");
+    let t = Instant::now();
+    loop {
+        for heard in h.poll() {
+            match heard {
+                Heard::Failed(why) => return why,
+                other => assert!(other != Heard::Ready, "ready without a model"),
+            }
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "neither ready nor failed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn without_the_model_it_says_so() {
+    assert_eq!(fails(Path::new(env!("CARGO_TARGET_TMPDIR")).join("not there")), Why::NoModel);
+    for f in ["tokens.txt", "encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx"] {
+        assert_eq!(fails(copy(&format!("without {f}"), f, None)), Why::NoModel, "{f}");
+    }
+}
+
+/// It must not take the app with it: a copy that was broken off, or is
+/// something else.
+#[test]
+fn with_a_broken_model_it_fails_and_the_app_lives() {
+    for f in ["tokens.txt", "encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx"] {
+        let whole = std::fs::read(folder("SPEECH_MODEL").join(f)).unwrap();
+        for (i, broken) in [&whole[..whole.len() / 2], &b"nothing like it"[..], &[]].into_iter().enumerate() {
+            println!("{f} {i}");
+            let why = fails(copy(&format!("broken {f} {i}"), f, Some(broken)));
+            assert!(matches!(why, Why::Failed(_)), "{f} {i}: {why:?}");
+        }
+    }
+}
+
+#[test]
+fn a_folder_with_any_name_will_do() {
+    let mut h = local_from(copy("語音 模型 é", "", None)).open(ZH).expect("open");
+    let t = Instant::now();
+    while !h.poll().contains(&Heard::Ready) {
+        assert!(t.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

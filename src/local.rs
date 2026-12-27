@@ -1,7 +1,6 @@
 //! Speech to text by a model that runs in this process, for Windows. This is
 //! everything between a model and `Hearing`: threads, a backlog, the end, and
-//! what fails. The model itself is behind [`Model`] and [`Stream`]; there is
-//! none yet, and nothing here is part of the library until `lib.rs` names it.
+//! what fails. The model itself, behind [`Model`] and [`Stream`], is in x_asr.rs.
 //! tests/local.rs puts it through the checks for any engine.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};

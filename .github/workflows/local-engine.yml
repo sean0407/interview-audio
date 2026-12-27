@@ -1,0 +1,95 @@
+# The engine for Windows with its real speech model: tests/x_asr.rs, and how
+# much it gets right. test.yml has neither the model nor the library. No
+# secrets; the speech is made up on the spot.
+name: Local engine
+on:
+  workflow_dispatch:
+  push:
+    branches: [swarm/W2, main]
+    paths:
+      - .github/workflows/local-engine.yml
+      - Cargo.toml
+      - Cargo.lock
+      - src/lib.rs
+      - src/local.rs
+      - src/sentences.rs
+      - src/session/**
+      - src/session.rs
+      - src/x_asr.rs
+      - tests/hearing/**
+      - tests/x_asr.rs
+      - examples/write_down.rs
+permissions:
+  contents: read
+concurrency:
+  group: local-engine-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      RELEASES: https://github.com/k2-fsa/sherpa-onnx/releases/download
+      VOICE: kokoro-multi-lang-v1_1
+      X_ASR: sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05
+      LIBRARY: sherpa-onnx-v2.0.4-win-x64-shared-MT-Release-lib
+      # With it the build takes the library from there and fetches nothing.
+      SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/fetched
+      SPEECH_MODEL: ${{ github.workspace }}/fetched/model
+      SPEECH_SOUNDS: ${{ github.workspace }}/sounds
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: "pip install --require-hashes --only-binary=:all: -r bench/windows/requirements.txt"
+      # The hashes are the ones GitHub shows for these files.
+      - name: Fetch the model, the library and the voice
+        run: |
+          mkdir fetched && cd fetched
+          fetch() {
+            curl -fsSL --retry 3 -o "$2.tar.bz2" "$RELEASES/$1/$2.tar.bz2"
+            echo "$3 *$2.tar.bz2" | sha256sum -c
+          }
+          fetch v2.0.4 "$LIBRARY" 895a0160132486804490370626028fc97eac9c2fa3fcf6284b838ebbe4d15050
+          fetch asr-models "$X_ASR" fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74
+          fetch tts-models "$VOICE" 6875844c082121da6e448dcb1e7f22f579042589e48611907a7d4913e88bed62
+          tar xjf "$LIBRARY.tar.bz2" && tar xjf "$X_ASR.tar.bz2" && tar xjf "$VOICE.tar.bz2"
+          mv "$X_ASR" model
+          (cd model && ls -l && sha256sum tokens.txt ./*.onnx)
+          (cd "$LIBRARY/lib" && ls -l && sha256sum ./*.dll)
+          ls -l /c/Windows/System32/onnxruntime* || echo "Windows has no onnxruntime of its own"
+      - run: python bench/windows/measure.py make "fetched/$VOICE" sounds
+      - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
+      # Windows may have another onnxruntime.dll, which counts unless there is
+      # one beside the program.
+      - name: Build, with the library beside each program
+        run: |
+          cargo test --locked --features local --lib --test local --test x_asr --example write_down --no-run --message-format=json > built.json
+          python -c "
+          import json, os, shutil, glob
+          for l in open('built.json', encoding='utf-8'):
+              exe = json.loads(l).get('executable') if l.startswith('{') else None
+              if exe:
+                  print(exe)
+                  [shutil.copy(d, os.path.dirname(exe)) for d in glob.glob(f'fetched/{os.environ[\"LIBRARY\"]}/lib/*.dll')]
+          "
+      - run: cargo test --locked --features local --lib sentences
+      - run: cargo test --locked --features local --test local
+      # Two at once: each keeps up to two processors busy.
+      - run: cargo test --locked --features local --test x_asr -- --test-threads=2 --nocapture
+      - name: What it writes down
+        run: |
+          cargo build --locked --features local --example write_down --message-format=json > built.json
+          exe=$(python -c "import json;print([j['executable'] for j in map(json.loads, open('built.json', encoding='utf-8')) if j.get('executable')][-1])")
+          cp "fetched/$LIBRARY"/lib/*.dll "$(dirname "$exe")"
+          "$exe" sounds engine.tsv "$SPEECH_MODEL"
+          python bench/windows/measure.py report sounds engine.tsv | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        run: cat engine.tsv

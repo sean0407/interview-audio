@@ -4,9 +4,15 @@
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Only macOS has devices so far.
 mod capture;
 mod fake;
+#[cfg(all(windows, feature = "local"))]
+mod local;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(any(test, all(windows, feature = "local")))]
+mod sentences;
 mod session;
+#[cfg(all(windows, feature = "local"))]
+mod x_asr;
 #[cfg(test)]
 mod access_tests;
 
@@ -21,6 +27,8 @@ pub mod engine {
     pub use crate::fake::{Ear, Fake, Line, Model, Script, What, fake, voice, voice_loud};
     #[cfg(target_os = "macos")]
     pub use crate::mac::{Apple, apple};
+    #[cfg(all(windows, feature = "local"))]
+    pub use crate::x_asr::{local, local_from};
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

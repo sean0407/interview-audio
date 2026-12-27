@@ -1,20 +1,21 @@
-//! What the Mac's own recognition makes of the sounds of bench/windows, for
-//! comparison: `cargo run --example write_down -- FOLDER TO.tsv`. FOLDER has
-//! list.tsv; what is written is explained in measure.py.
+//! What this computer's engine makes of the sounds of bench/windows:
+//! `cargo run --example write_down -- FOLDER TO.tsv`, on Windows with
+//! `--features local` and the folder of the model as a third argument. FOLDER
+//! has list.tsv; what is written is explained in measure.py.
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(windows, feature = "local"))))]
 fn main() {
-    eprintln!("only a Mac has this recognition");
+    eprintln!("no recognition here");
     std::process::exit(1);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, feature = "local")))]
 fn main() -> interview_audio::Result<()> {
-    mac::run()
+    own::run()
 }
 
-#[cfg(target_os = "macos")]
-mod mac {
+#[cfg(any(target_os = "macos", all(windows, feature = "local")))]
+mod own {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -26,16 +27,20 @@ mod mac {
     pub fn run() -> Result<()> {
         let mut args = std::env::args().skip(1);
         let (Some(folder), Some(to)) = (args.next(), args.next()) else { bail!("which folder, and where to?") };
+        #[cfg(target_os = "macos")]
+        let engine = engine::apple();
+        #[cfg(windows)]
+        let engine = engine::local_from(args.next().context("where is the model?")?);
         let (folder, mut table) = (Path::new(&folder), String::new());
         for line in std::fs::read_to_string(folder.join("list.tsv"))?.lines() {
             let f: Vec<&str> = line.split('\t').collect();
             let [wav, lang, _, begin, end, _] = f[..] else { bail!("list.tsv: {line}") };
             let samples = sound(&folder.join(wav)).with_context(|| wav.to_string())?;
             let lang = if lang == "zh-TW" { Lang::ZhTw } else { Lang::EnUs };
-            let (text, first, last) = hear(&samples, lang).with_context(|| wav.to_string())?;
+            let (text, first, last) = hear(&*engine, &samples, lang).with_context(|| wav.to_string())?;
             let since = |t: Option<f64>, of: &str| t.map_or("none".into(), |t| format!("{:.2}", t - of.parse::<f64>().unwrap_or(0.0)));
             let (first, late) = (since(first, begin), since(last, end));
-            // Its computing is in another process: not measured.
+            // Its computing isn't measured.
             table += &format!("{wav}\t{first}\t{late}\t0\t{:.2}\t{text}\t{text}\n", samples.len() as f64 / RATE as f64);
             eprintln!("{wav}: {text}");
         }
@@ -50,8 +55,8 @@ mod mac {
     }
 
     /// At the speed of talk. The text, and when it first and last changed.
-    fn hear(samples: &[f32], lang: Lang) -> Result<(String, Option<f64>, Option<f64>)> {
-        let mut h = engine::apple().open(lang)?;
+    fn hear(engine: &dyn Engine, samples: &[f32], lang: Lang) -> Result<(String, Option<f64>, Option<f64>)> {
+        let mut h = engine.open(lang)?;
         let t = Instant::now();
         while !words(&h.poll(), &mut Text::default())? {
             ensure!(t.elapsed() < Duration::from_secs(600), "its model doesn't load");
