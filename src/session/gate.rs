@@ -7,8 +7,11 @@
 
 use std::collections::VecDeque;
 
-/// 300 ms: Bluetooth loudspeakers.
-const LATE: usize = 15;
+/// So many pieces the microphone's sound comes after what was played, for the
+/// devices' times may put it up to 100 ms before that.
+pub(super) const EARLY: usize = 5;
+/// And it is up to 300 ms late on top: Bluetooth loudspeakers.
+const LATE: usize = EARLY + 16;
 /// The microphone stays open for this many pieces after the voice (240 ms).
 const HOLD: usize = 12;
 /// Pieces that are compared: at least 3 seconds, at most 10.
@@ -42,8 +45,11 @@ pub(super) struct Gate {
     both: VecDeque<Both>,
     fresh: usize,
     misses: usize,
-    /// How loud what is played gets to the microphone, for 1.
+    /// How loud what is played gets to the microphone, for 1: usually, for the
+    /// loudest of the last pieces.
     echo: f32,
+    /// And at its loudest. With short peaks that is much more.
+    peak: f32,
     /// Pieces for which that still counts.
     leaks: usize,
     /// Pieces that still pass after the voice.
@@ -60,17 +66,26 @@ fn loudest(played: &[f32; LATE]) -> f32 {
 
 impl Gate {
     pub fn new() -> Gate {
-        Gate { played: 0.0, lately: [0.0; LATE], both: VecDeque::new(), fresh: 0, misses: 0, echo: 0.0, leaks: 0, open: 0 }
+        Gate { played: 0.0, lately: [0.0; LATE], both: VecDeque::new(), fresh: 0, misses: 0, echo: 0.0, peak: 0.0, leaks: 0, open: 0 }
     }
 
     /// The same 20 ms of both sides: the loudspeakers' part of `mine` becomes
     /// silent, the rest stays as it is. Says so when it has just measured that
     /// the microphone hears them, or that it doesn't any more.
     pub fn pass(&mut self, theirs: &[f32], mine: &mut [f32]) -> Option<bool> {
+        self.plays(theirs);
+        self.hears(mine)
+    }
+
+    /// The first half of `pass`, while the microphone's sound isn't there yet.
+    pub fn plays(&mut self, theirs: &[f32]) {
         self.lately.rotate_right(1);
         self.lately[0] = rms(theirs);
         // An echo is gone after about half a second.
         self.played = loudest(&self.lately).max(self.played * 0.85);
+    }
+
+    fn hears(&mut self, mine: &mut [f32]) -> Option<bool> {
         if self.leaks > 0 {
             self.leaks -= 1;
             if self.leaks == 0 {
@@ -93,7 +108,7 @@ impl Gate {
             }
         }
 
-        if self.leaks == 0 || loud > 3.0 * self.echo * self.played {
+        if self.leaks == 0 || loud > (3.0 * self.echo).max(1.5 * self.peak) * self.played {
             self.open = HOLD;
         } else {
             self.open = self.open.saturating_sub(1);
@@ -111,7 +126,7 @@ impl Gate {
         // An echo only adds to what the person says: where the microphone hears
         // much less than it, there is none.
         let less = last.iter().filter(|b| b.1 < 0.3 * echo * loudest(&b.0)).count();
-        if self.leaks > 0 && alike(last) < UNLIKE && less >= LESS {
+        if self.leaks > 0 && alike(last).0 < UNLIKE && less >= LESS {
             self.misses += 1;
             if self.misses < MISSES {
                 return None;
@@ -122,19 +137,25 @@ impl Gate {
             return Some(false);
         }
         self.misses = 0;
-        if alike(all) < ALIKE {
+        let (much, late) = alike(all);
+        if much < ALIKE {
             return None;
         }
         let mut ratios: Vec<f32> = all.iter().map(|b| b.1 / loudest(&b.0)).collect();
         let at = ratios.len() * 6 / 10;
         self.echo = *ratios.select_nth_unstable_by(at, f32::total_cmp).1;
+        // What was loud itself, against the very piece that it is the echo of.
+        let mut peaks: Vec<f32> = all.iter().filter(|b| b.0[late] >= 0.5 * loudest(&b.0)).map(|b| b.1 / b.0[late]).collect();
+        let at = peaks.len() / 2;
+        self.peak = if peaks.is_empty() { 0.0 } else { *peaks.select_nth_unstable_by(at, f32::total_cmp).1 };
         self.leaks = LASTS;
         Some(true)
     }
 }
 
-/// How much both go up and down together, for the lateness that fits best.
-fn alike(both: &[Both]) -> f32 {
+/// How much both go up and down together, for the lateness that fits best, and
+/// that.
+fn alike(both: &[Both]) -> (f32, usize) {
     let n = both.len() as f32;
     // As the ear hears it, and a loud word of the person counts no more than
     // the loudest echo, or it would outweigh all the rest.
@@ -145,7 +166,7 @@ fn alike(both: &[Both]) -> f32 {
     let mine = |b: &Both| ear(b.1.min(most));
     let mean = both.iter().map(mine).sum::<f32>() / n;
     if mean < ear(FAINT) {
-        return 0.0;
+        return (0.0, 0);
     }
     let at = |late: usize| {
         let theirs = both.iter().map(|b| ear(b.0[late])).sum::<f32>() / n;
@@ -153,10 +174,10 @@ fn alike(both: &[Both]) -> f32 {
         for (t, m) in both.iter().map(|b| (ear(b.0[late]) - theirs, mine(b) - mean)) {
             (tt, mm, tm) = (tt + t * t, mm + m * m, tm + t * m);
         }
-        // NaN if one of them is constant, which `max` leaves out.
         tm / (tt * mm).sqrt()
     };
-    (0..LATE).map(at).fold(0.0, f32::max)
+    // NaN if one of them is constant, which is not more than anything.
+    (0..LATE).map(|late| (at(late), late)).fold((0.0, 0), |most, a| if a.0 > most.0 { a } else { most })
 }
 
 #[cfg(test)]

@@ -1,9 +1,11 @@
 //! The scheduling behind `Session`. Each side has a thread of its own, a
 //! [`Lane`], that alone uses its `Hearing`; another thread hands them the sound,
-//! from the devices (see `capture`) or as samples, and one hands the events on (see `outbox`). `open` may take long, so
-//! it gets a thread each time.
+//! from the devices (see `capture`) or as samples, and one hands the events on
+//! (see `outbox`). `open` may take long, so it gets a thread each time.
 
 mod echo;
+#[cfg(test)]
+mod feed_tests;
 mod gate;
 mod lane;
 mod outbox;
@@ -12,6 +14,7 @@ mod tests;
 #[cfg(test)]
 mod wiring_tests;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -23,7 +26,7 @@ use anyhow::{Context, bail};
 use crate::capture::{self, Caught, Devices, FRAME, Out, RATE, Timeline, Wanted};
 use crate::{Engine, Event, Input, Lang, Result, Span, Speaker, Why};
 use echo::Theirs;
-use gate::Gate;
+use gate::{EARLY, Gate};
 use lane::Lane;
 use outbox::{CHANNEL, Outbox};
 
@@ -141,6 +144,7 @@ impl Session {
                 Out::NewDevice(_) => feed.forget_echo(),
                 Out::Lost(side, why) => feed.lose(speakers[side], why),
             });
+            feed.let_all_go();
             let mut sinks = feed.sinks;
             // The last words are written while the devices end.
             sinks.iter_mut().for_each(|s| s.to = None);
@@ -297,40 +301,69 @@ struct Feed<'a> {
     shared: &'a Shared,
     sinks: Vec<Sink>,
     gate: Gate,
+    /// The microphone's last pieces: they wait until it is known what was
+    /// played up to `EARLY` pieces later.
+    held: VecDeque<Vec<f32>>,
     /// Samples so far.
     fed: usize,
 }
 
 impl Feed<'_> {
     fn new(shared: &Shared, sinks: Vec<Sink>) -> Feed<'_> {
-        Feed { shared, sinks, gate: Gate::new(), fed: 0 }
+        Feed { shared, sinks, gate: Gate::new(), held: VecDeque::new(), fed: 0 }
     }
 
     /// The same piece of time of every side. Whether anyone still listens.
     fn give(&mut self, mut frame: Vec<(Speaker, Vec<f32>)>) -> bool {
         self.fed += frame.first().map_or(0, |f| f.1.len());
-        if let [(Speaker::Theirs, theirs), (Speaker::Mine, mine)] = &mut frame[..]
-            && let Some(leaks) = self.gate.pass(theirs, mine)
-        {
-            lock(&self.shared.theirs).leaks(leaks.then_some(self.fed as f64 / RATE));
-        }
-        for (speaker, samples) in frame {
-            if let Some(sink) = self.sinks.iter_mut().find(|s| s.speaker == speaker) {
-                sink.give(samples, self.shared);
+        if let [(Speaker::Theirs, theirs), (Speaker::Mine, mine)] = &mut frame[..] {
+            self.held.push_back(std::mem::take(mine));
+            let theirs = std::mem::take(theirs);
+            if self.held.len() > EARLY {
+                self.let_go(&theirs);
+            } else {
+                self.gate.plays(&theirs);
             }
+            self.hand(Speaker::Theirs, theirs);
+        } else {
+            frame.into_iter().for_each(|(speaker, samples)| self.hand(speaker, samples));
         }
         self.sinks.iter().for_each(|s| s.check(self.shared));
         self.sinks.iter().any(|s| s.to.is_some())
     }
 
+    fn hand(&mut self, speaker: Speaker, samples: Vec<f32>) {
+        if let Some(sink) = self.sinks.iter_mut().find(|s| s.speaker == speaker) {
+            sink.give(samples, self.shared);
+        }
+    }
+
+    /// The microphone's oldest piece, now that `theirs` is played.
+    fn let_go(&mut self, theirs: &[f32]) {
+        let Some(mut mine) = self.held.pop_front() else { return };
+        if let Some(leaks) = self.gate.pass(theirs, &mut mine) {
+            lock(&self.shared.theirs).leaks(leaks.then_some(self.fed as f64 / RATE));
+        }
+        self.hand(Speaker::Mine, mine);
+    }
+
+    /// Nothing that they play now matters to what is held.
+    fn let_all_go(&mut self) {
+        while !self.held.is_empty() {
+            self.let_go(&[]);
+        }
+    }
+
     /// Another device hears the loudspeakers in another way, or not at all.
     fn forget_echo(&mut self) {
+        self.let_all_go();
         self.gate = Gate::new();
         lock(&self.shared.theirs).leaks(None);
     }
 
     /// Its device is gone. The side itself says so, after its last words.
     fn lose(&mut self, speaker: Speaker, why: Why) {
+        self.let_all_go();
         match self.sinks.iter_mut().find(|s| s.speaker == speaker) {
             Some(sink) => {
                 let _ = sink.cut.set((Instant::now(), Some(why)));
@@ -361,6 +394,7 @@ fn play(shared: &Shared, sinks: &mut Vec<Sink>, theirs: &[f32], mine: &[f32], t0
         };
         feed.give(vec![(Speaker::Theirs, piece(theirs)), (Speaker::Mine, piece(mine))]);
     }
+    feed.let_all_go();
     *sinks = feed.sinks;
 }
 
