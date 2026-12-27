@@ -1,26 +1,211 @@
-//! The scheduling behind `Session`: not written yet.
+//! The scheduling behind `Session`. Each side has a thread of its own, a
+//! [`Lane`], that alone uses its `Hearing`; another thread plays the sound to
+//! them, and one hands the events on (see `outbox`). `open` may take long, so
+//! it gets a thread each time.
 
-use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+mod echo;
+mod gate;
+mod lane;
+mod outbox;
+#[cfg(test)]
+mod tests;
 
-use crate::{Engine, Event, Input, Lang, Result};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, channel, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
-pub(crate) struct Session {}
+use anyhow::{Context, bail};
+
+use crate::{Engine, Event, Input, Lang, Result, Span, Speaker, Why};
+use echo::Theirs;
+use gate::Gate;
+use lane::Lane;
+use outbox::{CHANNEL, Outbox};
+
+const RATE: f64 = 48000.0;
+/// 20 ms.
+const FRAME: usize = 960;
+/// How often a side looks at its engine when no sound comes.
+const TICK: Duration = Duration::from_millis(20);
+/// Pieces of sound on their way to a side, about 10 seconds.
+const QUEUE: usize = 512;
+/// How long `start` waits for a side to open.
+const OPEN: Duration = Duration::from_secs(5);
+/// `stop` returns within 2 seconds. A bit before, the microphone's words no
+/// longer wait for what the other side says.
+const CLOSE: Duration = Duration::from_millis(1900);
+const LAST_WORDS: Duration = Duration::from_millis(1700);
+
+/// Text on the shared timeline; `settled`: a `Final`.
+#[derive(Clone, Debug)]
+struct Words {
+    settled: bool,
+    text: String,
+    span: Span,
+}
+
+struct Shared {
+    out: Outbox,
+    /// The language asked for, and how many times one was.
+    want: Mutex<(u64, Lang)>,
+    /// Since when it is to end, and whether anyone wants the last words.
+    ending: OnceLock<(Instant, bool)>,
+    theirs: Mutex<Theirs>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<()> {
+    std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).context("starting a thread")
+}
+
+pub(crate) struct Session {
+    shared: Arc<Shared>,
+    events: Receiver<Event>,
+    /// Disconnected once the threads with the sound and the engine are done.
+    done: Receiver<()>,
+}
 
 impl Session {
-    pub(crate) fn start(_input: Input, _lang: Lang, _engine: Arc<dyn Engine>) -> Result<Session> {
-        todo!("Session::start")
+    pub(crate) fn start(input: Input, lang: Lang, engine: Arc<dyn Engine>) -> Result<Session> {
+        let t0 = Instant::now();
+        let Input::Samples { theirs, mine, realtime } = input else {
+            bail!("listening to this computer's sound or microphone is not available yet");
+        };
+        let shared = Arc::new(Shared {
+            out: Outbox::default(),
+            want: Mutex::new((0, lang)),
+            ending: OnceLock::new(),
+            theirs: Mutex::new(Theirs::new(lang)),
+        });
+        let (to_caller, events) = sync_channel(CHANNEL);
+        let (working, done) = channel();
+        let s = shared.clone();
+        spawn("events", move || s.out.pump(to_caller))?;
+        // From here on, dropping it ends whatever has started.
+        let session = Session { shared: shared.clone(), events, done };
+
+        let (opened, opening) = channel();
+        let side = |speaker| -> Result<Sink> {
+            let (to, sound) = sync_channel(QUEUE);
+            let lane = Lane::new(speaker, lang, engine.clone(), shared.clone(), sound, !realtime, opened.clone());
+            let working = working.clone();
+            spawn("listening", move || {
+                lane.live();
+                drop(working);
+            })?;
+            Ok(Sink { speaker, to: Some(to), patient: !realtime })
+        };
+        let sinks = (side(Speaker::Theirs)?, side(Speaker::Mine)?);
+        drop(opened);
+        spawn("sound", move || {
+            play(&shared, sinks, &theirs, &mine, realtime.then_some(t0));
+            drop(working);
+        })?;
+
+        let mut failed = vec![];
+        loop {
+            match opening.recv_timeout(OPEN.saturating_sub(t0.elapsed())) {
+                Ok(Err(why)) => failed.push(why),
+                // One is enough. The other, or both if they take that long,
+                // may still turn out `Lost`.
+                Ok(Ok(())) | Err(RecvTimeoutError::Timeout) => return Ok(session),
+                Err(RecvTimeoutError::Disconnected) => bail!("neither side can be transcribed: {}", failed.join("; ")),
+            }
+        }
     }
 
     pub(crate) fn events(&self) -> &Receiver<Event> {
-        todo!("Session::events")
+        &self.events
     }
 
-    pub(crate) fn set_lang(&self, _lang: Lang) {
-        todo!("Session::set_lang")
+    pub(crate) fn set_lang(&self, lang: Lang) {
+        let mut want = lock(&self.shared.want);
+        *want = (want.0 + 1, lang);
     }
 
     pub(crate) fn stop(self) -> Vec<Event> {
-        todo!("Session::stop")
+        self.close(true)
+    }
+
+    /// Does nothing the second time.
+    fn close(&self, last_words: bool) -> Vec<Event> {
+        let (since, _) = *self.shared.ending.get_or_init(|| (Instant::now(), last_words));
+        // Nothing is ever sent. What is stuck goes on without us.
+        let _ = self.done.recv_timeout(CLOSE.saturating_sub(since.elapsed()));
+        self.shared.out.send(Event::Stopped);
+        self.events.iter().collect()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.close(false);
+    }
+}
+
+/// Where a side's sound goes.
+struct Sink {
+    speaker: Speaker,
+    to: Option<SyncSender<Vec<f32>>>,
+    /// Sound that can wait.
+    patient: bool,
+}
+
+impl Sink {
+    /// Never waits for a side that is stuck, unless the sound can wait.
+    fn give(&mut self, mut samples: Vec<f32>, shared: &Shared) {
+        while let Some(to) = &self.to {
+            match to.try_send(samples) {
+                Ok(()) => return,
+                Err(TrySendError::Disconnected(_)) => {
+                    self.to = None;
+                    return;
+                }
+                Err(TrySendError::Full(_)) if !self.patient => {
+                    self.to = None;
+                    shared.out.send(Event::Lost { speaker: self.speaker, why: Why::Failed("the transcriber doesn't keep up".into()) });
+                    return;
+                }
+                Err(TrySendError::Full(_)) if shared.ending.get().is_some() => return,
+                Err(TrySendError::Full(back)) => {
+                    samples = back;
+                    sleep(Duration::from_millis(2));
+                }
+            }
+        }
+    }
+}
+
+/// Plays both sides from `t0` on, each piece when it would have been heard; as
+/// fast as they take it without one. The shorter one goes on in silence.
+fn play(shared: &Shared, mut sinks: (Sink, Sink), theirs: &[f32], mine: &[f32], t0: Option<Instant>) {
+    let len = theirs.len().max(mine.len());
+    let mut gate = Gate::new();
+    for at in (0..len).step_by(FRAME) {
+        let to = (at + FRAME).min(len);
+        if let Some(t0) = t0 {
+            sleep((t0 + Duration::from_secs_f64(to as f64 / RATE)).saturating_duration_since(Instant::now()));
+        }
+        if shared.ending.get().is_some() {
+            return;
+        }
+        let piece = |s: &[f32]| {
+            let mut p = s[at.min(s.len())..to.min(s.len())].to_vec();
+            p.resize(to - at, 0.0);
+            p
+        };
+        let (theirs, mut mine) = (piece(theirs), piece(mine));
+        gate.plays(&theirs);
+        gate.mine(&mut mine);
+        sinks.0.give(theirs, shared);
+        sinks.1.give(mine, shared);
+    }
+    // A side ends when its sound does.
+    while shared.ending.get().is_none() {
+        sleep(TICK);
     }
 }
