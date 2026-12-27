@@ -156,7 +156,7 @@ impl Talk {
             with.model.decode(&self.sound);
             if with.model.is_endpoint(&self.sound) {
                 let words = self.look(true)?;
-                if words.is_empty() && self.settled == 0 {
+                if false && words.is_empty() && self.settled == 0 {
                     self.begin_anew();
                 } else {
                     with.model.reset(&self.sound);
