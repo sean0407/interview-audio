@@ -30,6 +30,10 @@ const TAIL: f64 = 1.0;
 const QUIET: Duration = Duration::from_secs(4);
 /// How long the microphone's words wait for what the loudspeakers said.
 const WAIT: Duration = Duration::from_secs(1);
+/// But only until so many seconds after they were said, where the engine has
+/// written down what the loudspeakers said by then: X-ASR on Windows takes 1.2.
+/// A Mac's may take more than 3, so there nothing is cut short.
+const WRITTEN: Option<f64> = if cfg!(windows) { Some(2.4) } else { None };
 /// And how many of them at most.
 const HELD: usize = 1000;
 
@@ -226,10 +230,26 @@ pub(super) struct Lane {
     said: VecDeque<Span>,
     partial: Option<Words>,
     floor: f64,
-    /// The microphone's words that may be an echo, and since when.
+    /// The microphone's words that may be an echo, and until when they wait.
     held: VecDeque<(Instant, Words)>,
+    /// `WRITTEN`.
+    written: Option<f64>,
     /// The caller has a partial that nothing has replaced yet.
     shown: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Another `WRITTEN`, for what a test starts on its thread.
+    pub(crate) static OTHER_WRITTEN: std::cell::Cell<Option<Option<f64>>> = const { std::cell::Cell::new(None) };
+}
+
+fn written() -> Option<f64> {
+    #[cfg(test)]
+    if let Some(other) = OTHER_WRITTEN.get() {
+        return other;
+    }
+    WRITTEN
 }
 
 impl Lane {
@@ -260,6 +280,7 @@ impl Lane {
             partial: None,
             floor: 0.0,
             held: VecDeque::new(),
+            written: written(),
             shown: false,
         }
     }
@@ -388,18 +409,30 @@ impl Lane {
                 Heard::Downloading => self.shared.out.send(Event::Downloading),
                 // It was, before it got here.
                 Heard::Ready => {}
-                Heard::Partial(text, span) => self.words(Instant::now(), Words::new(false, &text, self.base, span)),
+                Heard::Partial(text, span) => self.fresh(Words::new(false, &text, self.base, span)),
                 Heard::Final(text, span) => {
                     // One right before it fails may have been under way.
                     let sure = !matches!(heard.peek(), Some(Heard::Failed(_)));
-                    self.words(Instant::now(), Words { sure, ..Words::new(true, &text, self.base, span) });
+                    self.fresh(Words { sure, ..Words::new(true, &text, self.base, span) });
                 }
                 Heard::Failed(why) => return self.breaks(why),
             }
         }
     }
 
-    fn words(&mut self, at: Instant, mut words: Words) {
+    /// Words that the engine has just written.
+    fn fresh(&mut self, words: Words) {
+        let ago = (self.secs() - words.span.end).max(0.0);
+        let wait = match self.written {
+            // One that comes later than that: the loudspeakers' words may too.
+            Some(all) if ago < all && self.writes.is_none() => WAIT.min(Duration::from_secs_f64(all - ago)),
+            _ => WAIT,
+        };
+        self.words(Instant::now() + wait, words);
+    }
+
+    /// They wait `until` then if they may be an echo.
+    fn words(&mut self, until: Instant, mut words: Words) {
         let Span { start, end } = words.span;
         // One that only starts there is another one, however short.
         let had = if start < self.from - EDGE { self.had } else { self.from + EDGE };
@@ -432,7 +465,7 @@ impl Lane {
             }
         }
         if self.speaker == Speaker::Mine {
-            self.held.push_back((at, words));
+            self.held.push_back((until, words));
         } else {
             self.send(words);
         }
@@ -461,10 +494,14 @@ impl Lane {
     /// Sends the held words on that are no echo, as far as that is clear or
     /// they have waited long enough; or `all` of them.
     fn release(&mut self, all: bool) {
+        self.release_at(all, Instant::now());
+    }
+
+    fn release_at(&mut self, all: bool, now: Instant) {
         let last = all || self.shared.ending.get().is_some_and(|e| e.0.elapsed() >= LAST_WORDS);
-        while let Some((since, words)) = self.held.front() {
+        while let Some((until, words)) = self.held.front() {
             let clear = if words.text.is_empty() { Some(false) } else { lock(&self.shared.theirs).echo(words, self.lang) };
-            let late = last || since.elapsed() >= WAIT || self.held.len() > HELD;
+            let late = last || now >= *until || self.held.len() > HELD;
             let Some(echo) = clear.or(late.then_some(false)) else { return };
             if let Some((_, mut words)) = self.held.pop_front() {
                 if echo {
@@ -670,7 +707,7 @@ impl Lane {
             Over::Now => true,
         };
         if let Some(rest) = self.partial.take_if(|w| stays(w)) {
-            self.words(Instant::now(), Words { settled: true, ..rest });
+            self.words(Instant::now() + WAIT, Words { settled: true, ..rest });
         }
         let from = match over {
             Over::From(from) => from,
@@ -705,7 +742,7 @@ impl Lane {
         }
         (self.lang, self.base, self.from, self.floor) = (lang, trial.base, counts, counts);
         for (at, words) in trial.words {
-            self.words(at, words);
+            self.words(at + WAIT, words);
         }
     }
 

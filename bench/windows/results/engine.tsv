@@ -1,92 +1,92 @@
 en1-0.wav	0.69	0.64	none	7.05	Could you walk me through project you're proud of and your own part in it	Could you walk me through project you're proud of and your own part in it
-en1-1.wav	1.08	0.48	none	7.20	Could you walk me through project you're proud of and your own part in it	Could you walk me through project you're proud of and your own part in it
-en1-2.wav	1.09	0.71	none	7.47	Could you walk me through project you're proud of and your own part in it	Could you walk me through project you're proud of and your own part in it
+en1-1.wav	1.09	0.49	none	7.20	Could you walk me through project you're proud of and your own part in it	Could you walk me through project you're proud of and your own part in it
+en1-2.wav	1.09	0.72	none	7.47	Could you walk me through project you're proud of and your own part in it	Could you walk me through project you're proud of and your own part in it
 en2-0.wav	1.09	1.01	none	8.18	We deploy with kubernetes and every pull request runs through continuous integration	We deploy with kubernetes and every pull request runs through continuous integration
-en2-1.wav	1.08	0.88	none	8.70	We deploy with kubernetes, and every poll request runs through continuous integration	We deploy with kubernetes, and every poll request runs through continuous integration
-en2-2.wav	1.09	0.76	none	8.83	We deploy with kubernetes and every poll request runs through continuous integration	We deploy with kubernetes and every poll request runs through continuous integration
-en3-0.wav	0.69	1.12	none	6.59	How would you reduce the latency of a slow database query	How would you reduce the latency of a slow database query
-en3-1.wav	0.69	1.16	none	7.04	How would you reduce the latency of a slow database query	How would you reduce the latency of a slow database query
-en3-2.wav	0.69	0.94	none	7.26	How would you reduce the latency of a slow database query	How would you reduce the latency of a slow database query
-en4-0.wav	1.08	0.77	none	7.43	I manage the marketing budget and report the conversion rate to our stakeholders	I manage the marketing budget and report the conversion rate to our stakeholders
-en4-1.wav	1.08	0.82	none	7.86	I managed the marketing budget and reported the conversion rate to our stakeholders	I managed the marketing budget and reported the conversion rate to our stakeholders
-en4-2.wav	1.08	0.61	none	8.07	I managed the marketing budget and reported the conversion rate to our stakeholders	I managed the marketing budget and reported the conversion rate to our stakeholders
+en2-1.wav	0.69	0.89	none	8.70	We deploy with kubernetes, and every poll request runs through continuous integration	We deploy with kubernetes, and every poll request runs through continuous integration
+en2-2.wav	1.11	0.79	none	8.83	We deploy with kubernetes and every poll request runs through continuous integration	We deploy with kubernetes and every poll request runs through continuous integration
+en3-0.wav	0.71	1.12	none	6.59	How would you reduce the latency of a slow database query	How would you reduce the latency of a slow database query
+en3-1.wav	0.69	1.17	none	7.04	How would you reduce the latency of a slow database query	How would you reduce the latency of a slow database query
+en3-2.wav	0.71	0.95	none	7.26	How would you reduce the latency of a slow database query	How would you reduce the latency of a slow database query
+en4-0.wav	1.09	0.77	none	7.42	I manage the marketing budget and report the conversion rate to our stakeholders	I manage the marketing budget and report the conversion rate to our stakeholders
+en4-1.wav	1.09	0.83	none	7.86	I managed the marketing budget and reported the conversion rate to our stakeholders	I managed the marketing budget and reported the conversion rate to our stakeholders
+en4-2.wav	1.10	0.62	none	8.07	I managed the marketing budget and reported the conversion rate to our stakeholders	I managed the marketing budget and reported the conversion rate to our stakeholders
 mixed1-30.wav	1.07	0.65	none	8.54	我們的後端用 Python 跟 Django 資料庫式 PostGresql	我們的後端用 Python 跟 Django 資料庫式 PostGresql
-mixed1-5.wav	1.08	0.86	none	8.71	我們得後端用 Python 跟 Django 資料庫是 PostGres u	我們得後端用 Python 跟 Django 資料庫是 PostGres u
-mixed1-60.wav	1.08	1.02	none	8.15	我們的後端用 Python 跟 Django 資料庫是 Postgresql	我們的後端用 Python 跟 Django 資料庫是 Postgresql
-mixed1-90.wav	1.05	0.90	none	8.74	我們的後端用 Python Ginjango 資料庫是 PostGreSQL	我們的後端用 Python Ginjango 資料庫是 PostGreSQL
-mixed10-30.wav	1.07	0.60	none	8.59	那次奧瑞是因為 Redis 的 cache 過期， 我後來補了 managing	那次奧瑞是因為 Redis 的 cache 過期， 我後來補了 managing
-mixed10-5.wav	1.07	0.60	none	8.98	那次奧瑞是因為 Redis 的 cache 過期， 我後來補了 managering	那次奧瑞是因為 Redis 的 cache 過期， 我後來補了 managering
+mixed1-5.wav	1.08	0.88	none	8.71	我們得後端用 Python 跟 Django， 資料庫是 PostGresql	我們得後端用 Python 跟 Django， 資料庫是 PostGresql
+mixed1-60.wav	1.10	1.07	none	8.15	我們的後端用 Python 跟 Django 資料庫是 Postgresql	我們的後端用 Python 跟 Django 資料庫是 Postgresql
+mixed1-90.wav	1.09	0.90	none	8.74	我們的後端用 Python Ginjango 資料庫是 PostGreSQL	我們的後端用 Python Ginjango 資料庫是 PostGreSQL
+mixed10-30.wav	1.08	0.59	none	8.60	那次奧瑞是因為 Redis 的 cache 過期， 我後來補了 managing	那次奧瑞是因為 Redis 的 cache 過期， 我後來補了 managing
+mixed10-5.wav	1.09	0.61	none	8.97	那次奧瑞是因為 Redis 的 cache 過期， 我後來補了 managering	那次奧瑞是因為 Redis 的 cache 過期， 我後來補了 managering
 mixed10-60.wav	1.09	0.88	none	8.31	那次奧利是因為 redis 的 cache 過期， 我後來補了 managering	那次奧利是因為 redis 的 cache 過期， 我後來補了 managering
-mixed10-90.wav	1.07	0.56	none	8.70	那次奧利是因為 redis 的 cache 過期， 我後來補了 manage	那次奧利是因為 redis 的 cache 過期， 我後來補了 manage
-mixed11-30.wav	1.07	0.86	none	8.73	沃德 leadership style 比較偏 coaching 會定期跟團隊 one on one	沃德 leadership style 比較偏 coaching 會定期跟團隊 one on one
-mixed11-5.wav	1.07	0.59	none	8.99	沃德 leadership style 比較偏 cogan， 會定期跟團隊 one on one	沃德 leadership style 比較偏 cogan， 會定期跟團隊 one on one
-mixed11-60.wav	1.09	0.76	none	8.42	我的 leadership style 比較偏 coaching 會定期跟團隊 one on one	我的 leadership style 比較偏 coaching 會定期跟團隊 one on one
-mixed11-90.wav	1.06	0.77	none	8.87	獲得 leadership style 比較偏 coaching 會定期跟團隊 one on one	獲得 leadership style 比較偏 coaching 會定期跟團隊 one on one
-mixed12-30.wav	1.07	0.96	none	9.14	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub Action 自動部署	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub Action 自動部署
-mixed12-5.wav	1.07	0.74	none	9.34	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub Action 自動部署	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub Action 自動部署
-mixed12-60.wav	1.11	0.92	none	8.66	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub Action 自動部署	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub Action 自動部署
-mixed12-90.wav	1.05	0.97	none	9.20	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub actions 自動部署	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub actions 自動部署
-mixed2-30.wav	0.67	0.97	none	9.11	我把服務搬到 kubernetes 上面， 再用 terraform 管理基礎設施	我把服務搬到 kubernetes 上面， 再用 terraform 管理基礎設施
-mixed2-5.wav	1.08	1.08	none	9.51	我把服務搬到 Kubernete 上面， 再用 terraform 管理基礎設施	我把服務搬到 Kubernete 上面， 再用 terraform 管理基礎設施
-mixed2-60.wav	0.68	1.05	none	8.53	我把服務搬到 kubernete 上面， 再用 terraform 管理基礎設施	我把服務搬到 kubernete 上面， 再用 terraform 管理基礎設施
-mixed2-90.wav	1.05	0.93	none	9.22	我把服務搬到 kubernete 上面， 再用 teleport 管理基礎設施	我把服務搬到 kubernete 上面， 再用 teleport 管理基礎設施
-mixed3-30.wav	1.07	0.75	none	8.43	前端主要是 React 和 TypeScript， 我也會寫 unit test	前端主要是 React 和 TypeScript， 我也會寫 unit test
-mixed3-5.wav	1.09	0.60	none	8.57	前端主要是 React 和 TypeScript， 我也會寫 unit test	前端主要是 React 和 TypeScript， 我也會寫 unit test
-mixed3-60.wav	1.08	0.88	none	7.80	前端主要是 React 和 TypeScript， 我也會寫 unit test	前端主要是 React 和 TypeScript， 我也會寫 unit test
-mixed3-90.wav	1.06	0.88	none	8.36	前端主要是 React 和 TypeScript， 我也會寫 unit test	前端主要是 React 和 TypeScript， 我也會寫 unit test
-mixed4-30.wav	1.08	0.82	none	8.36	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination
-mixed4-5.wav	1.08	0.74	none	8.83	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination
-mixed4-60.wav	1.09	0.62	none	8.06	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination
-mixed4-90.wav	1.05	0.54	none	8.70	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination
+mixed10-90.wav	1.09	0.59	none	8.70	那次奧瑞是因為 redis 的 cache 過期， 我後來補了 manage	那次奧瑞是因為 redis 的 cache 過期， 我後來補了 manage
+mixed11-30.wav	1.07	0.84	none	8.76	沃德 leadership style 比較偏 coaching 會定期跟團隊 one on one	沃德 leadership style 比較偏 coaching 會定期跟團隊 one on one
+mixed11-5.wav	1.08	0.63	none	9.00	沃德 leadership style 比較偏 cogan， 會定期跟團隊 one on one	沃德 leadership style 比較偏 cogan， 會定期跟團隊 one on one
+mixed11-60.wav	1.09	0.77	none	8.42	我的 leadership style 比較偏 coaching 會定期跟團隊 one on one	我的 leadership style 比較偏 coaching 會定期跟團隊 one on one
+mixed11-90.wav	1.08	0.78	none	8.87	獲得 leadership style 比較偏 coaching 會定期跟團隊 one on one	獲得 leadership style 比較偏 coaching 會定期跟團隊 one on one
+mixed12-30.wav	1.08	0.97	none	9.13	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub actions 自動部署	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub actions 自動部署
+mixed12-5.wav	1.08	0.78	none	9.30	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub Action 自動部署	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub Action 自動部署
+mixed12-60.wav	1.09	0.95	none	8.66	機器學習的 pipeline 跑在 docker 裡面， 用 gitub Action 自動部署	機器學習的 pipeline 跑在 docker 裡面， 用 gitub Action 自動部署
+mixed12-90.wav	1.07	0.94	none	9.20	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub actions 自動部署	機器學習的 pipeline 跑在 docker 裡面， 用 GitHub actions 自動部署
+mixed2-30.wav	0.67	0.68	none	8.94	我把服務搬到 kubernetes 上面， 再用 terraform 管理基礎設施	我把服務搬到 kubernetes 上面， 再用 terraform 管理基礎設施
+mixed2-5.wav	1.09	1.07	none	9.51	我把服務搬到 Kubernete 上面， 再用 terraform 管理基礎設施	我把服務搬到 Kubernete 上面， 再用 terraform 管理基礎設施
+mixed2-60.wav	1.09	1.07	none	8.51	我把服務搬到 kubernete 上面， 再用 terraform 管理基礎設施	我把服務搬到 kubernete 上面， 再用 terraform 管理基礎設施
+mixed2-90.wav	1.07	0.94	none	9.22	我把服務搬到 Kubernete 上面， 再用 terraform 管理基礎設施	我把服務搬到 Kubernete 上面， 再用 terraform 管理基礎設施
+mixed3-30.wav	1.08	0.75	none	8.43	前端主要是 React 和 TypeScript， 我也會寫 unit test	前端主要是 React 和 TypeScript， 我也會寫 unit test
+mixed3-5.wav	1.10	0.61	none	8.58	前端主要是 React 和 TypeScript， 我也會寫 unit test	前端主要是 React 和 TypeScript， 我也會寫 unit test
+mixed3-60.wav	1.09	0.88	none	7.80	前端主要是 React 和 TypeScript， 我也會寫 unit test	前端主要是 React 和 TypeScript， 我也會寫 unit test
+mixed3-90.wav	1.06	0.89	none	8.36	前端主要是 React 和 TypeScript， 我也會寫 unit test	前端主要是 React 和 TypeScript， 我也會寫 unit test
+mixed4-30.wav	1.08	0.84	none	8.36	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination
+mixed4-5.wav	1.08	0.76	none	8.83	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination
+mixed4-60.wav	1.11	0.63	none	8.05	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination
+mixed4-90.wav	1.06	0.57	none	8.70	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination	你怎麼評估 retrieval 的品質， 又怎麼減少 hallucination
 mixed5-30.wav	1.08	1.02	none	9.56	上線之後， latency 從兩秒降到三百毫秒， conversion rate 也提高了	上線之後， latency 從兩秒降到三百毫秒， conversion rate 也提高了
-mixed5-5.wav	1.08	0.76	none	9.81	上線之後， latency 從兩秒降到三百毫秒， conversion ray 也提高了	上線之後， latency 從兩秒降到三百毫秒， conversion ray 也提高了
-mixed5-60.wav	1.07	0.78	none	9.31	上線之後， latency 從兩秒降到三百毫秒， conversion rate 也提高了	上線之後， latency 從兩秒降到三百毫秒， conversion rate 也提高了
-mixed5-90.wav	1.06	0.92	none	9.73	上線之後， latency 從兩秒降到三百毫秒， conversion rate 也提高了	上線之後， latency 從兩秒降到三百毫秒， conversion rate 也提高了
-mixed6-30.wav	1.09	1.02	none	8.57	我每天早上帶 stand up meeting， 然後更新 Jira 上面的 ticket	我每天早上帶 stand up meeting， 然後更新 Jira 上面的 ticket
-mixed6-5.wav	1.08	0.76	none	8.82	我每天早上帶 stand up meeting， 然後更新 Jira 上面的 ticket	我每天早上帶 stand up meeting， 然後更新 Jira 上面的 ticket
-mixed6-60.wav	1.07	0.95	none	8.64	我每天早上帶 stand up meeting， 然後更新 Jira 上面的 ticket	我每天早上帶 stand up meeting， 然後更新 Jira 上面的 ticket
-mixed6-90.wav	1.05	0.64	none	9.03	我每天早賬帶 stand up meeting， 然後更新 Jira 上面的 ticket	我每天早賬帶 stand up meeting， 然後更新 Jira 上面的 ticket
-mixed7-30.wav	1.08	1.10	none	8.11	我們先做 up test， 再看 retention 跟 click through ray	我們先做 up test， 再看 retention 跟 click through ray
-mixed7-5.wav	1.09	0.98	none	8.20	倭門仙做 up test， 再看 retention 跟 click through read	倭門仙做 up test， 再看 retention 跟 click through read
-mixed7-60.wav	1.10	1.15	none	7.53	我們先做 up test， 再看 retention 跟 click through rate	我們先做 up test， 再看 retention 跟 click through rate
-mixed7-90.wav	1.06	0.66	none	8.09	我們先做 up test， 再看 retention 跟 click through rate	我們先做 up test， 再看 retention 跟 click through rate
-mixed8-30.wav	1.08	0.70	none	8.50	這個 pull request 要先過 call review 才能 merge 到 main branch	這個 pull request 要先過 call review 才能 merge 到 main branch
-mixed8-5.wav	1.08	0.89	none	8.67	這個 pull request 要先過 call review 才能 merge 到 main branch	這個 pull request 要先過 call review 才能 merge 到 main branch
-mixed8-60.wav	1.08	1.15	none	8.03	這個 pull request 要先過 code review 才能 merge 到 main branch	這個 pull request 要先過 code review 才能 merge 到 main branch
-mixed8-90.wav	1.06	0.83	none	8.42	這個 pull request 要先過 call review 才能 merge 到 main branch	這個 pull request 要先過 call review 才能 merge 到 main branch
-mixed9-30.wav	1.08	0.59	none	8.59	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I
-mixed9-5.wav	1.09	0.86	none	8.72	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I
-mixed9-60.wav	1.09	0.76	none	7.91	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I
-mixed9-90.wav	1.10	0.69	none	8.55	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I
-plain1-30.wav	1.09	0.83	none	9.26	你好， 謝謝你今天過來， 請先用三分鐘介紹一下你自己	你好， 謝謝你今天過來， 請先用三分鐘介紹一下你自己
-plain1-5.wav	1.09	1.03	none	9.56	你好， 謝謝你今天過來， 請先用三分鐘介紹一下你自己	你好， 謝謝你今天過來， 請先用三分鐘介紹一下你自己
+mixed5-5.wav	1.09	0.79	none	9.81	上線之後， latency 從兩秒降到三百毫秒， conversion ray 也提高了	上線之後， latency 從兩秒降到三百毫秒， conversion ray 也提高了
+mixed5-60.wav	1.08	0.77	none	9.31	上線之後， latency 從兩秒降到三百毫秒， conversion rate 也提高了	上線之後， latency 從兩秒降到三百毫秒， conversion rate 也提高了
+mixed5-90.wav	1.09	0.93	none	9.73	上線之後， latency 從兩秒降到三百毫秒， conversion rate 也提高了	上線之後， latency 從兩秒降到三百毫秒， conversion rate 也提高了
+mixed6-30.wav	1.08	1.07	none	8.55	我每天早上帶 stand up meeting， 然後更新 Jira 上面的 ticket	我每天早上帶 stand up meeting， 然後更新 Jira 上面的 ticket
+mixed6-5.wav	1.09	0.77	none	8.82	我每天早上帶 stand up meeting， 然後更新 Jira 上面的 ticket	我每天早上帶 stand up meeting， 然後更新 Jira 上面的 ticket
+mixed6-60.wav	1.08	0.97	none	8.64	我每天早上帶 stand up meeting， 然後更新 Jira 上面的 ticket	我每天早上帶 stand up meeting， 然後更新 Jira 上面的 ticket
+mixed6-90.wav	1.08	1.12	none	9.03	我每天早賬帶 stand up meeting， 然後更新 Jira 上面的 ticket	我每天早賬帶 stand up meeting， 然後更新 Jira 上面的 ticket
+mixed7-30.wav	1.08	1.09	none	8.11	我們先做 up test， 再看 retention 跟 click through ray	我們先做 up test， 再看 retention 跟 click through ray
+mixed7-5.wav	1.09	0.98	none	8.20	倭門仙座 test， 再看 retention 跟 click through read	倭門仙座 test， 再看 retention 跟 click through read
+mixed7-60.wav	1.09	1.16	none	7.53	我們先做 up test， 再看 retention 跟 click through rate	我們先做 up test， 再看 retention 跟 click through rate
+mixed7-90.wav	1.07	0.66	none	8.09	我們先做 up test， 再看 retention 跟 click through rate	我們先做 up test， 再看 retention 跟 click through rate
+mixed8-30.wav	1.08	0.69	none	8.49	這個 pull request 要先過 call review 才能 merge 到 main branch	這個 pull request 要先過 call review 才能 merge 到 main branch
+mixed8-5.wav	1.08	0.91	none	8.67	這個破 request 要先過 call review 才能 merge 到 main branch	這個破 request 要先過 call review 才能 merge 到 main branch
+mixed8-60.wav	1.08	0.67	none	8.03	這個 pull request 要先過 code review 才能 merge 到 main branch	這個 pull request 要先過 code review 才能 merge 到 main branch
+mixed8-90.wav	1.08	0.85	none	8.42	這個 pull request 要先過 call review 才能 merge 到 main branch	這個 pull request 要先過 call review 才能 merge 到 main branch
+mixed9-30.wav	1.08	0.60	none	8.59	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I
+mixed9-5.wav	1.10	0.86	none	8.73	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I
+mixed9-60.wav	1.09	0.77	none	7.91	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I
+mixed9-90.wav	1.07	0.70	none	8.55	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I	我用 Excel 做 dashboard， 每週跟 stakeholder 報告 K P I
+plain1-30.wav	1.09	0.85	none	9.26	你好， 謝謝你今天過來， 請先用三分鐘介紹一下你自己	你好， 謝謝你今天過來， 請先用三分鐘介紹一下你自己
+plain1-5.wav	1.09	1.04	none	9.56	你好， 謝謝你今天過來， 請先用三分鐘介紹一下你自己	你好， 謝謝你今天過來， 請先用三分鐘介紹一下你自己
 plain1-60.wav	1.09	0.96	none	8.62	你好， 謝謝你今天過來， 請先用三分鐘介紹一下你自己	你好， 謝謝你今天過來， 請先用三分鐘介紹一下你自己
-plain1-90.wav	1.05	0.78	none	9.38	你好， 謝謝你今天過來， 請先用單分鐘介紹一下你自己	你好， 謝謝你今天過來， 請先用單分鐘介紹一下你自己
-plain2-30.wav	1.07	0.71	none	8.89	你再上一份工作裡最有成就感的專案是哪一個	你再上一份工作裡最有成就感的專案是哪一個
-plain2-5.wav	1.09	0.81	none	8.79	你再上一份工作裡最有成就感的專案是哪一個	你再上一份工作裡最有成就感的專案是哪一個
+plain1-90.wav	1.06	0.78	none	9.38	你好， 謝謝你今天過來， 請先用三分鐘介紹一下你自己	你好， 謝謝你今天過來， 請先用三分鐘介紹一下你自己
+plain2-30.wav	1.09	0.71	none	8.89	你再上一份工作裡最有成就感的專案是哪一個	你再上一份工作裡最有成就感的專案是哪一個
+plain2-5.wav	1.10	0.85	none	8.79	你再上一份工作裡最有成就感的專案是哪一個	你再上一份工作裡最有成就感的專案是哪一個
 plain2-60.wav	1.09	0.70	none	7.98	你再上一份工作裡最有成就感的專案是哪一個	你再上一份工作裡最有成就感的專案是哪一個
-plain2-90.wav	1.07	0.71	none	8.53	你再上一份工作裡， 最有成就感的專案是哪一個	你再上一份工作裡， 最有成就感的專案是哪一個
-plain3-30.wav	1.07	0.99	none	7.68	如果同事不同意你的設計， 你會怎麼溝通	如果同事不同意你的設計， 你會怎麼溝通
-plain3-5.wav	1.07	0.72	none	7.95	如果同事不同意你的設計， 你會怎麼溝通	如果同事不同意你的設計， 你會怎麼溝通
-plain3-60.wav	1.07	0.85	none	7.33	如果同事不同意你的設計， 你會怎麼溝通	如果同事不同意你的設計， 你會怎麼溝通
-plain3-90.wav	1.03	0.74	none	8.01	如果同事不同意你的設計， 你會怎麼溝通	如果同事不同意你的設計， 你會怎麼溝通
-plain4-30.wav	1.07	0.89	none	9.20	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率
-plain4-5.wav	1.12	0.70	none	9.38	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率
-plain4-60.wav	1.08	0.82	none	8.76	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率
-plain4-90.wav	1.06	0.74	none	9.40	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率
+plain2-90.wav	1.07	0.72	none	8.54	你再上一份工作裡， 最有成就感的專案是哪一個	你再上一份工作裡， 最有成就感的專案是哪一個
+plain3-30.wav	1.07	1.01	none	7.68	如果同事不同意你的設計， 你會怎麼溝通	如果同事不同意你的設計， 你會怎麼溝通
+plain3-5.wav	1.08	0.73	none	7.95	如果同事不同意你的設計， 你會怎麼溝通	如果同事不同意你的設計， 你會怎麼溝通
+plain3-60.wav	1.08	0.85	none	7.32	如果同事不同意你的設計， 你會怎麼溝通	如果同事不同意你的設計， 你會怎麼溝通
+plain3-90.wav	1.04	0.74	none	8.01	如果同事不同意你的設計， 你會怎麼溝通	如果同事不同意你的設計， 你會怎麼溝通
+plain4-30.wav	1.08	0.90	none	9.20	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率
+plain4-5.wav	1.10	0.67	none	9.42	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率
+plain4-60.wav	1.09	0.83	none	8.75	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率
+plain4-90.wav	1.07	0.75	none	9.41	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率	我負責規劃行銷預算， 也要追蹤每一季的營業額和毛利率
 plain5-30.wav	1.09	1.04	none	9.55	客戶投訴的時候， 我會先道歉， 再確認訂單和出貨記錄	客戶投訴的時候， 我會先道歉， 再確認訂單和出貨記錄
-plain5-5.wav	1.09	0.73	none	9.85	客戶投訴的時候， 我會先道歉再去認訂單和出貨記錄	客戶投訴的時候， 我會先道歉再去認訂單和出貨記錄
-plain5-60.wav	1.09	1.04	none	9.04	客戶投訴的時候， 我會先道歉， 再確認定單盒出貨記錄	客戶投訴的時候， 我會先道歉， 再確認定單盒出貨記錄
-plain5-90.wav	1.06	1.06	none	10.09	客戶投訴的時候， 我會先道歉， 再確認定單核出貨記錄	客戶投訴的時候， 我會先道歉， 再確認定單核出貨記錄
-plain6-30.wav	1.04	0.91	none	9.19	我們用使用者訪談找出痛點， 再決定產品的優先順序	我們用使用者訪談找出痛點， 再決定產品的優先順序
-plain6-5.wav	1.08	1.08	none	9.50	我們用使用著訪談找出痛點， 在決定產品的優先順序	我們用使用著訪談找出痛點， 在決定產品的優先順序
-plain6-60.wav	1.07	0.88	none	8.70	我們用使用著幫譚找出痛點， 在決定產品的優先順序	我們用使用著幫譚找出痛點， 在決定產品的優先順序
-plain6-90.wav	1.03	1.04	none	9.61	我們用時用者訪談找出痛點， 再決定產品的優先順序	我們用時用者訪談找出痛點， 再決定產品的優先順序
-plain7-30.wav	1.08	0.99	none	9.10	但這個職權需要輪班， 請問你對薪資合到值日有什麼想法	但這個職權需要輪班， 請問你對薪資合到值日有什麼想法
-plain7-5.wav	1.08	0.78	none	9.31	這個職缺需要輪班， 請問你對辛茲河道值日有什麼想法	這個職缺需要輪班， 請問你對辛茲河道值日有什麼想法
-plain7-60.wav	1.09	0.91	none	8.67	這個職缺需要輪班， 請問你對薪資合到值日有什麼想法？	這個職缺需要輪班， 請問你對薪資合到值日有什麼想法？
-plain7-90.wav	1.07	0.59	none	9.06	這個職權需要輪班， 請問你對薪資合到值日有什麼想法	這個職權需要輪班， 請問你對薪資合到值日有什麼想法
-plain8-30.wav	1.09	0.52	none	10.06	資料庫的鎖因設計不好， 查詢就會變慢。 記憶題也會不夠	資料庫的鎖因設計不好， 查詢就會變慢。 記憶題也會不夠
-plain8-5.wav	1.09	0.75	none	10.32	資料庫的索引設計不好， 查詢就會變慢， 記憶體也會不夠	資料庫的索引設計不好， 查詢就會變慢， 記憶體也會不夠
-plain8-60.wav	1.08	0.77	none	9.31	資料庫的索引設計不好， 查詢就會變慢， 記憶體也會不夠	資料庫的索引設計不好， 查詢就會變慢， 記憶體也會不夠
-plain8-90.wav	1.05	0.71	none	10.43	資料庫的左引設計不好， 查詢就會變慢， 記憶體也會不夠	資料庫的左引設計不好， 查詢就會變慢， 記憶體也會不夠
+plain5-5.wav	1.09	0.73	none	9.85	客戶投訴的時候， 我會先道歉再去認定單核出貨記錄	客戶投訴的時候， 我會先道歉再去認定單核出貨記錄
+plain5-60.wav	1.09	1.03	none	9.05	客戶投訴的時候， 我會先道歉， 再確認定單盒出貨記錄	客戶投訴的時候， 我會先道歉， 再確認定單盒出貨記錄
+plain5-90.wav	1.08	1.06	none	10.09	客戶投訴的時候， 我會先道歉， 再確認定單核出貨記錄	客戶投訴的時候， 我會先道歉， 再確認定單核出貨記錄
+plain6-30.wav	1.04	0.91	none	9.20	我們用使用者訪談找出痛點， 再決定產品的優先順序	我們用使用者訪談找出痛點， 再決定產品的優先順序
+plain6-5.wav	1.08	1.09	none	9.49	我們用使用著訪談找出痛點， 在決定產品的優先順序	我們用使用著訪談找出痛點， 在決定產品的優先順序
+plain6-60.wav	1.08	0.89	none	8.70	我們用使用著幫譚找出痛點， 在決定產品的優先順序	我們用使用著幫譚找出痛點， 在決定產品的優先順序
+plain6-90.wav	1.04	1.09	none	9.61	我們用時用者訪談找出痛點， 再決定產品的優先順序	我們用時用者訪談找出痛點， 再決定產品的優先順序
+plain7-30.wav	1.08	1.01	none	9.10	這個職權需要輪班， 請問你對薪資合到值日有什麼想法	這個職權需要輪班， 請問你對薪資合到值日有什麼想法
+plain7-5.wav	1.09	0.78	none	9.31	這個職缺需要輪班， 請問你對辛茲河道值日有什麼想法	這個職缺需要輪班， 請問你對辛茲河道值日有什麼想法
+plain7-60.wav	1.09	0.92	none	8.67	這個職缺需要輪班， 請問你對薪資合到值日有什麼想法？	這個職缺需要輪班， 請問你對薪資合到值日有什麼想法？
+plain7-90.wav	1.07	0.60	none	9.05	這個職權需要輪班， 請問你對薪資合到值日有什麼想法？	這個職權需要輪班， 請問你對薪資合到值日有什麼想法？
+plain8-30.wav	1.10	0.52	none	10.06	資料庫的鎖因設計不好， 查詢就會變慢。 記憶題也會不夠	資料庫的鎖因設計不好， 查詢就會變慢。 記憶題也會不夠
+plain8-5.wav	1.10	0.77	none	10.32	資料庫的索引設計不好， 查詢就會變慢， 記憶體也會不夠	資料庫的索引設計不好， 查詢就會變慢， 記憶體也會不夠
+plain8-60.wav	1.09	0.79	none	9.31	資料庫的索引設計不好， 查詢就會變慢， 記憶題也會不夠	資料庫的索引設計不好， 查詢就會變慢， 記憶題也會不夠
+plain8-90.wav	1.08	0.89	none	10.26	資料庫的左引設計不好， 查詢就會變慢， 記憶體也會不夠	資料庫的左引設計不好， 查詢就會變慢， 記憶體也會不夠

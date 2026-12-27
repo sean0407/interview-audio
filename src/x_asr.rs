@@ -24,7 +24,7 @@ const FILES: [(&str, &str); 4] = [
     ("joiner.int8.onnx", "aedb7fa697b2ab43f20499826fff7c997eea7d67db77be97769aeeeb726e63b3"),
 ];
 /// So many seconds without a word end a sentence that has no full stop. The
-/// microphone's sentences then wait another second for the echo.
+/// microphone's wait for the echo runs at the same time: `WRITTEN` in lane.rs.
 const PAUSE: f32 = 0.7;
 /// After a long silence the model misses the first words: it begins anew each
 /// time it has heard none for so many seconds,

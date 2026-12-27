@@ -15,7 +15,7 @@ concurrency:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 110
+    timeout-minutes: 125
     defaults:
       run:
         shell: bash
@@ -26,6 +26,10 @@ jobs:
       - uses: ./.github/actions/windows-engine
       # A short one first: what is wrong at once needn't take an hour.
       - run: SPEECH_MINUTES=6 cargo test --locked --features local --test x_asr an_hour_of_talk -- --ignored --nocapture 2>&1 | tee hour.txt
+      # Whether more of the loudspeakers' words get through as the person's.
+      - run: cargo test --locked --features local --lib no_more_echoes -- --ignored --nocapture 2>&1 | tee echoes.txt
       - run: cargo test --locked --features local --test x_asr an_hour_of_talk -- --ignored --nocapture 2>&1 | tee hour.txt
       - if: always()
         run: grep -E "^(block|memory|test )" hour.txt >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        run: grep -E "^echoes" echoes.txt >> "$GITHUB_STEP_SUMMARY"

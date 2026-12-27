@@ -8,6 +8,8 @@ mod echo;
 mod feed_tests;
 mod gate;
 mod lane;
+#[cfg(all(test, windows, feature = "local"))]
+mod leak_tests;
 mod outbox;
 #[cfg(test)]
 mod tests;
