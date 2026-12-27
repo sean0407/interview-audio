@@ -742,7 +742,6 @@ fn a_side_that_fails_to_open_after_it_stops_is_lost() {
 /// opens later is let go without a word.
 #[test]
 fn a_side_that_never_opens_after_it_stops_is_lost() {
-    const { assert!(RETURN.as_millis() < 5000) };
     let returned = Arc::new(AtomicBool::new(false));
     let r = returned.clone();
     let fake = engine(vec![says(Speaker::Theirs, f64::INFINITY, "請自我介紹"), says(Speaker::Mine, f64::INFINITY, "好我叫小明")]);
@@ -866,10 +865,28 @@ fn stop_brings_what_nobody_handed_on() {
     let said = |text: &str| Event::Final { speaker: Speaker::Mine, text: text.into(), span: Span { start: 0.0, end: 1.0 } };
     to_caller.send(said("第一句")).unwrap();
     shared.out.send(said("第二句"));
-    shared.ending.set((Instant::now() - RETURN, true)).unwrap();
-    let got = Session { shared, events, done: channel().1, sides: vec![(Speaker::Mine, Arc::default())] }.stop();
+    shared.ending.set((Instant::now() - CLOSE, true)).unwrap();
+    let cut = Arc::new(Cut::default());
+    lock(&cut.sound).got = FRAME;
+    let got = Session { shared, events, done: channel().1, sides: vec![(Speaker::Mine, cut)] }.stop();
     assert_eq!(got, [said("第一句"), said("第二句"), Event::Lost { speaker: Speaker::Mine, why: too_long() }, Event::Stopped]);
     drop(to_caller);
+}
+
+/// One that the caller has no room for yet isn't in nobody's hands.
+#[test]
+fn an_event_is_with_the_caller_or_still_there() {
+    let out = Arc::new(Outbox::default());
+    let (to_caller, events) = sync_channel(0);
+    let o = out.clone();
+    let pump = std::thread::spawn(move || o.pump(to_caller));
+    out.send(Event::Downloading);
+    // Time to take it.
+    sleep(Duration::from_millis(100));
+    out.send(Event::Stopped);
+    assert_eq!(out.rest(), [Event::Downloading, Event::Stopped]);
+    assert_eq!(events.iter().count(), 0, "and not twice");
+    pump.join().unwrap();
 }
 
 /// English had opened, but was given up before it heard anything.

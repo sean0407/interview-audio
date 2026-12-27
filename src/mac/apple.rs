@@ -256,9 +256,9 @@ impl Hearing for Program {
         let late = self.gone.recv_timeout(FINISH) == Err(RecvTimeoutError::Timeout);
         let mut said = lock(&self.said);
         said.settle();
-        // Still loading, or stuck: nobody knows what was said. Without any sound
+        // Still loading, or stuck: nobody knows what else was said. Without any sound
         // it may never end by itself.
-        if late && said.sound && !said.words {
+        if late && said.sound {
             said.fail(Why::Failed("the transcriber took too long to finish".into()));
         }
         std::mem::take(&mut said.heard)
@@ -374,6 +374,12 @@ mod tests {
         p.push(&vec![0.1; 48000]).unwrap();
         let heard = Box::new(p).finish();
         assert!(matches!(heard.last(), Some(Heard::Failed(Why::Failed(why))) if why.contains("too long")), "{heard:?}");
+        // Nor is it if something was said before.
+        let mut p = Program::start("stuck").unwrap();
+        p.push(&vec![0.1; 48000]).unwrap();
+        lock(&p.said).take("final\t0\t0.5\t你好");
+        let heard = Box::new(p).finish();
+        assert!(matches!(heard.last(), Some(Heard::Failed(_))) && heard.iter().any(|h| matches!(h, Heard::Final(..))), "{heard:?}");
         // Without any there is nothing to miss.
         let heard = Box::new(Program::start("stuck").unwrap()).finish();
         assert!(heard.iter().all(|h| !matches!(h, Heard::Failed(_))), "{heard:?}");

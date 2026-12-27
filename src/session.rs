@@ -47,8 +47,6 @@ const PACKETS: usize = 1000;
 /// for anything any more. Dropping it takes at most 2.
 const LAST_WORDS: Duration = Duration::from_millis(4500);
 const CLOSE: Duration = Duration::from_millis(4750);
-/// Until then the events are collected.
-const RETURN: Duration = Duration::from_millis(4950);
 const DROP: Duration = Duration::from_millis(1900);
 
 /// Text on the shared timeline; `settled`: a `Final`, which may be empty.
@@ -233,22 +231,12 @@ impl Session {
             }
         }
         self.shared.out.send(Event::Stopped);
-        let mut got = vec![];
-        if last_words {
-            while let Ok(e) = self.events.recv_timeout(left(RETURN)) {
-                got.push(e);
-            }
-            // The thread that hands them on is late: what it still has.
-            let rest = self.shared.out.rest();
-            while let Ok(e) = self.events.recv_timeout(Duration::from_millis(if rest.is_empty() { 0 } else { 10 })) {
-                got.push(e);
-            }
-            got.extend(rest);
-            if got.last() != Some(&Event::Stopped) {
-                got.push(Event::Stopped);
-            }
+        if !last_words {
+            return vec![];
         }
-        got
+        // First what is with the caller already.
+        let rest = self.shared.out.rest();
+        self.events.try_iter().chain(rest).collect()
     }
 }
 
@@ -264,19 +252,17 @@ impl Drop for Session {
 #[derive(Default)]
 struct Cut {
     at: OnceLock<(Instant, Option<Why>)>,
-    ear: Mutex<Listens>,
+    sound: Mutex<Sound>,
 }
 
-/// Whether an engine has a side's sound. One that is open but hasn't taken over
-/// doesn't: it may be given up again.
-#[derive(Clone, Default)]
-enum Listens {
-    #[default]
-    NotYet,
-    /// It took over, or got through all of the sound at the end.
-    Yes,
-    /// None does any more, or the one at the end failed.
-    Broken(Why),
+/// The samples that a side got, and up to where engines got through all of them:
+/// one ended well there, another took over from it there, or it is written down.
+#[derive(Default)]
+struct Sound {
+    got: usize,
+    heard: usize,
+    /// What went wrong.
+    why: Option<Why>,
 }
 
 impl Cut {
@@ -289,15 +275,26 @@ impl Cut {
         let _ = self.at.set((Instant::now(), why));
     }
 
-    /// Why the side is lost if the session ends as it is now: its sound would
-    /// be gone without a word.
+    /// It has so many samples.
+    fn got(&self, all: usize) {
+        let mut sound = lock(&self.sound);
+        sound.got = sound.got.max(all);
+    }
+
+    /// An engine got through what is between these seconds.
+    fn heard(&self, from: f64, to: f64) {
+        let mut sound = lock(&self.sound);
+        if (from * RATE).round() as usize <= sound.heard {
+            sound.heard = sound.heard.max((to * RATE).round() as usize);
+        }
+    }
+
+    /// Why the side is lost if the session ends as it is now: its device is
+    /// gone, or nobody got through some of its sound.
     fn lost(&self) -> Option<Why> {
         let gone = self.get().map(|c| c.1.clone().unwrap_or_else(too_slow));
-        match lock(&self.ear).clone() {
-            Listens::Broken(why) => Some(why),
-            Listens::Yes => gone,
-            Listens::NotYet => gone.or_else(|| Some(too_long())),
-        }
+        let sound = lock(&self.sound);
+        if sound.heard >= sound.got { gone } else { sound.why.clone().or(gone).or_else(|| Some(too_long())) }
     }
 }
 
@@ -322,8 +319,14 @@ impl Sink {
 
     /// Never waits for a side that is stuck, unless the sound can wait.
     fn give(&mut self, mut samples: Vec<f32>, shared: &Shared) {
+        let some = samples.len();
         while let Some(to) = &self.to {
-            match to.try_send(samples) {
+            // Counted before the side can say that it has it.
+            let mut sound = lock(&self.cut.sound);
+            let sent = to.try_send(samples);
+            sound.got += if sent.is_ok() { some } else { 0 };
+            drop(sound);
+            match sent {
                 Ok(()) => return,
                 Err(TrySendError::Disconnected(_)) => {
                     self.to = None;
