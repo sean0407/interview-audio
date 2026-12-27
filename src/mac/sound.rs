@@ -26,7 +26,7 @@ use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::*;
 
 use super::access::{access, default_microphone};
-use crate::capture::{Caught, Devices, Layout, Missing, Packet, RATE, Wanted, decode};
+use crate::capture::{Caught, Devices, KEEP, Layout, Missing, Packet, RATE, WAIT, Wanted, decode};
 use crate::{Access, Device, Result, Why};
 
 /// How often it is looked whether all is still there.
@@ -37,6 +37,9 @@ const TICK: Duration = Duration::from_millis(20);
 const BEGIN: Duration = Duration::from_secs(8);
 /// A device that went away may come back, or another in its place, within this.
 const BACK: Duration = Duration::from_secs(3);
+/// A microphone sends sound all the time, also silence. After this long without
+/// something is wrong with it.
+const QUIET: Duration = Duration::from_secs(5);
 /// So many times within `CALM` it is begun anew, not more.
 const AGAIN: usize = 5;
 const CALM: Duration = Duration::from_secs(30);
@@ -104,6 +107,9 @@ struct To {
     to: SyncSender<Caught>,
     /// Why nothing more comes, if something said so.
     over: Arc<Mutex<Option<Over>>>,
+    /// When sound came last that isn't too late, or it began; and whether any
+    /// did.
+    came: Arc<Mutex<(Instant, bool)>>,
 }
 
 #[derive(Clone)]
@@ -115,7 +121,7 @@ enum Over {
 
 impl To {
     fn new(side: usize, to: &SyncSender<Caught>) -> To {
-        To { side, to: to.clone(), over: Arc::default() }
+        To { side, to: to.clone(), over: Arc::default(), came: Arc::new(Mutex::new((Instant::now(), false))) }
     }
 
     fn ends(&self, over: Over) {
@@ -126,15 +132,35 @@ impl To {
         self.over.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// For a device that never pauses.
+    fn how(&self, t: Instant) -> How {
+        match (self.over(), *self.came.lock().unwrap_or_else(|e| e.into_inner())) {
+            (Some(over), _) => How::ForGood(why(over)),
+            (None, (last, _)) if t.saturating_duration_since(last) >= QUIET => How::Quiet,
+            (None, (_, true)) => How::Well,
+            (None, (_, false)) => How::Begun,
+        }
+    }
+
     /// `clock`: the one its time is on, if it isn't the host's.
     fn sound(&self, buffer: &CMSampleBuffer, clock: Option<&CMClock>) {
         match read(buffer, clock) {
             // Never wait on macOS's queue; what doesn't fit is silence.
-            Ok(Some(packet)) => drop(self.to.try_send(Caught::Sound(self.side, packet))),
+            Ok(Some(packet)) => {
+                if in_time(&packet, Mac.now()) {
+                    *self.came.lock().unwrap_or_else(|e| e.into_inner()) = (Instant::now(), true);
+                }
+                let _ = self.to.try_send(Caught::Sound(self.side, packet));
+            }
             Ok(None) => {}
             Err(why) => self.ends(Over::ForGood(why)),
         }
     }
+}
+
+/// Whether the timeline still has a place for it, or already.
+fn in_time(p: &Packet, now: f64) -> bool {
+    p.at + p.samples.len() as f64 / p.rate > now - WAIT && p.at < now - WAIT + KEEP
 }
 
 /// None for one without sound in it.
@@ -233,6 +259,35 @@ fn answer<T>(from: &Receiver<T>, until: impl Fn() -> bool) -> Option<T> {
     }
 }
 
+/// Starts something that says later whether it began; None if it hasn't when
+/// `until` says to give up. Then it is stopped, and again if it begins after
+/// all: stopping what hasn't begun may do nothing.
+fn begin(start: impl FnOnce(Box<dyn Fn(Option<Over>)>), stop: impl Fn() + Clone + 'static, until: impl Fn() -> bool) -> Option<Option<Over>> {
+    let (tell, told) = channel();
+    let given_up = Arc::new(Mutex::new(false));
+    let (gone, stops) = (given_up.clone(), stop.clone());
+    start(Box::new(move |error| {
+        // Held until it is told, or it could be given up in between.
+        let gone = gone.lock().unwrap_or_else(|e| e.into_inner());
+        if !*gone {
+            let _ = tell.send(error);
+        } else if error.is_none() {
+            stops();
+        }
+    }));
+    if let Some(said) = answer(&told, until) {
+        return Some(said);
+    }
+    let mut given_up = given_up.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(said) = told.try_recv() {
+        return Some(said);
+    }
+    *given_up = true;
+    drop(given_up);
+    stop();
+    None
+}
+
 struct System {
     stream: Retained<SCStream>,
     output: Retained<SystemOutput>,
@@ -240,7 +295,7 @@ struct System {
 }
 
 impl System {
-    fn begin(side: usize, to: &SyncSender<Caught>, ending: &AtomicBool) -> Result<System, Why> {
+    fn begin(side: usize, to: &SyncSender<Caught>, ending: &AtomicBool) -> Result<Arc<System>, Why> {
         // Asking for the displays would make macOS ask the person.
         if access(Device::SystemSound) != Access::Granted {
             return Err(Why::NoPermission);
@@ -282,20 +337,31 @@ impl System {
                         .addStreamOutput_type_sampleHandlerQueue_error(ProtocolObject::from_ref(&*output), kind, Some(&queue))
                         .map_err(|e| failed(e.localizedDescription()))?;
                 }
-                let system = System { stream, output, _queue: queue };
-                let (block, begun) = done();
-                system.stream.startCaptureWithCompletionHandler(Some(&block));
-                match answer(&begun, enough) {
+                // macOS lets go of the block on a thread of its own.
+                #[allow(clippy::arc_with_non_send_sync)]
+                let system = Arc::new(System { stream, output, _queue: queue });
+                let (one, two) = (system.clone(), system.clone());
+                let start = move |begun: Box<dyn Fn(Option<Over>)>| {
+                    let block = RcBlock::new(move |error: *mut NSError| begun(error.as_ref().map(over)));
+                    one.stream.startCaptureWithCompletionHandler(Some(&block));
+                };
+                match begin(start, move || drop(two.end()), enough) {
                     Some(None) => Ok(system),
                     Some(Some(over)) => Err(why(over)),
-                    None => {
-                        // It may begin after all.
-                        let _ = system.end();
-                        Err(slow())
-                    }
+                    None => Err(slow()),
                 }
             }
         })
+    }
+
+    /// It hands over nothing while the Mac is quiet: only macOS tells.
+    fn how(&self) -> How {
+        match self.output.ivars().over() {
+            None => How::Well,
+            // Perhaps its display is gone.
+            Some(Over::Broke(_)) => How::Broke,
+            Some(Over::ForGood(why)) => How::ForGood(why),
+        }
     }
 
     /// Asks it to end. It has once there is an answer.
@@ -391,8 +457,18 @@ impl Mic {
         })
     }
 
+    fn how(&self, id: Option<&str>) -> How {
+        match self.output.ivars().to.how(Instant::now()) {
+            How::ForGood(why) => How::ForGood(why),
+            _ if !self.runs(id) => How::Broke,
+            // The person may have taken it back meanwhile.
+            How::Quiet if access(Device::Microphone) != Access::Granted => How::ForGood(Why::NoPermission),
+            how => how,
+        }
+    }
+
     /// Still the right one, and running.
-    fn well(&self, id: Option<&str>) -> bool {
+    fn runs(&self, id: Option<&str>) -> bool {
         // SAFETY: plain calls.
         unsafe { self.device.isConnected() && self.session.isRunning() && (id.is_some() || default_microphone().is_none_or(|d| d.uniqueID() == self.device.uniqueID())) }
     }
@@ -413,38 +489,110 @@ impl Drop for Mic {
 
 // ---- keeping both ----
 
+/// How what listens to a device is.
+#[derive(Debug, PartialEq)]
+enum How {
+    /// Begun, and too short a time ago to say more.
+    Begun,
+    Well,
+    /// It runs, but no sound comes that can be used.
+    Quiet,
+    /// It stopped, or its device isn't there any more.
+    Broke,
+    ForGood(Why),
+}
+
+/// How long to try again.
+struct Patience {
+    /// It is lost after so long without.
+    back: Duration,
+    /// Having run for so long, it counts as well again.
+    calm: Duration,
+    /// The time between two tries gets longer, up to this.
+    pause: Duration,
+    /// It is begun so many times within `CALM`, not more.
+    again: usize,
+}
+
+/// With the screen locked or asleep there is no display, and no sound without
+/// one; it comes back with the person.
+const SYSTEM: Patience = Patience { back: Duration::from_secs(300), calm: Duration::from_secs(5), pause: Duration::from_secs(10), again: usize::MAX };
+const MIC: Patience = Patience { back: BACK, calm: Duration::ZERO, pause: Duration::ZERO, again: AGAIN };
+
 /// One side. `T` is what listens to it at the moment.
 struct Kept<T> {
     side: usize,
+    patience: Patience,
     now: Option<T>,
-    /// Since when there is none.
-    since: Instant,
+    /// When that was begun.
+    began: Instant,
+    /// Since when it isn't well.
+    since: Option<Instant>,
+    /// Not to be tried before, and how long to wait the next time.
+    next: Instant,
+    pause: Duration,
     /// When it was begun anew.
     begun: Vec<Instant>,
+    /// It was begun anew because no sound came, and none has since.
+    quiet: bool,
 }
 
 impl<T> Kept<T> {
-    fn new(side: usize, now: T) -> Kept<T> {
-        Kept { side, now: Some(now), since: Instant::now(), begun: vec![] }
+    fn new(side: usize, patience: Patience, now: T) -> Kept<T> {
+        let t = Instant::now();
+        Kept { side, patience, now: Some(now), began: t, since: None, next: t, pause: LOOK, begun: vec![], quiet: false }
     }
 
-    /// What was there is gone: another in its place. Why it is lost, if it is.
-    fn again(&mut self, tell: &dyn Fn(Caught), begin: impl FnOnce() -> Result<T, Why>) -> Option<Why> {
-        if self.now.take().is_some() {
-            self.since = Instant::now();
-            tell(Caught::NewDevice(self.side));
-        }
-        self.begun.retain(|t| t.elapsed() < CALM);
-        if self.begun.len() >= AGAIN {
-            return Some(failed("it stops again and again"));
-        }
-        match begin() {
-            Ok(now) => {
-                self.begun.push(Instant::now());
-                self.now = Some(now);
+    /// Looks after it at `t`: if it is gone, another in its place. Why it is
+    /// lost, if it is.
+    fn look(&mut self, t: Instant, how: impl FnOnce(&T) -> How, tell: &dyn Fn(Caught), begin: impl FnOnce() -> Result<T, Why>) -> Option<Why> {
+        match self.now.as_ref().map_or(How::Broke, how) {
+            How::Begun => None,
+            How::Well => {
+                self.quiet = false;
+                if t.duration_since(self.began) >= self.patience.calm {
+                    (self.since, self.pause) = (None, LOOK);
+                }
                 None
             }
-            Err(why) => (why == Why::NoPermission || self.since.elapsed() >= BACK).then_some(why),
+            How::Quiet if self.quiet => Some(failed("no sound comes from the microphone")),
+            How::Quiet => {
+                self.quiet = true;
+                self.again(t, tell, begin)
+            }
+            How::Broke => self.again(t, tell, begin),
+            How::ForGood(why) => Some(why),
+        }
+    }
+
+    fn again(&mut self, t: Instant, tell: &dyn Fn(Caught), begin: impl FnOnce() -> Result<T, Why>) -> Option<Why> {
+        let stopped = self.now.take().is_some();
+        let since = *self.since.get_or_insert(t);
+        if stopped {
+            // Nothing is heard until there is another: what was measured with
+            // the old one is forgotten now.
+            tell(Caught::NewDevice(self.side));
+        }
+        let long = t.duration_since(since) >= self.patience.back;
+        self.begun.retain(|b| t.duration_since(*b) < CALM);
+        if self.begun.len() >= self.patience.again || (stopped && long) {
+            return Some(failed("it stops again and again"));
+        }
+        if t < self.next {
+            return None;
+        }
+        self.next = t + self.pause.min(self.patience.pause);
+        self.pause *= 2;
+        match begin() {
+            Ok(now) => {
+                self.begun.push(t);
+                (self.now, self.began) = (Some(now), t);
+                if self.patience.calm.is_zero() {
+                    self.since = None;
+                }
+                None
+            }
+            Err(why) => (why == Why::NoPermission || long).then_some(why),
         }
     }
 }
@@ -462,9 +610,9 @@ fn keep(wanted: Wanted, to: SyncSender<Caught>, ending: &AtomicBool, first: impl
         }
     };
     let mut missing = vec![];
-    let mut system = wanted.system.and_then(|side| System::begin(side, &to, ending).map(|s| Kept::new(side, s)).map_err(|why| missing.push((side, why))).ok());
+    let mut system = wanted.system.and_then(|side| System::begin(side, &to, ending).map(|s| Kept::new(side, SYSTEM, s)).map_err(|why| missing.push((side, why))).ok());
     let id = wanted.mic.as_ref().and_then(|m| m.1.as_deref());
-    let mut mic = wanted.mic.as_ref().and_then(|m| Mic::begin(m.0, id, &to).map(|now| Kept::new(m.0, now)).map_err(|why| missing.push((m.0, why))).ok());
+    let mut mic = wanted.mic.as_ref().and_then(|m| Mic::begin(m.0, id, &to).map(|now| Kept::new(m.0, MIC, now)).map_err(|why| missing.push((m.0, why))).ok());
     first(missing);
 
     let mut looked = Instant::now();
@@ -477,12 +625,7 @@ fn keep(wanted: Wanted, to: SyncSender<Caught>, ending: &AtomicBool, first: impl
         autoreleasepool(|_| {
             if let Some(s) = &mut system {
                 let side = s.side;
-                let lost = match s.now.as_ref().map(|n| n.output.ivars().over()) {
-                    Some(None) => None,
-                    Some(Some(Over::ForGood(why))) => Some(why),
-                    // Perhaps its display is gone.
-                    Some(Some(Over::Broke(_))) | None => s.again(&tell, || System::begin(side, &to, ending)),
-                };
+                let lost = s.look(Instant::now(), |s| s.how(), &tell, || System::begin(side, &to, ending));
                 if let Some(why) = lost.filter(|_| !ending.load(SeqCst)) {
                     tell(Caught::Lost(side, why));
                     system.take().and_then(|s| s.now).iter().for_each(|n| drop(n.end()));
@@ -490,14 +633,9 @@ fn keep(wanted: Wanted, to: SyncSender<Caught>, ending: &AtomicBool, first: impl
             }
             if let Some(m) = &mut mic {
                 let side = m.side;
-                let bad = m.now.as_ref().and_then(|n| n.output.ivars().to.over());
-                let lost = match (&m.now, bad) {
-                    (_, Some(over)) => Some(why(over)),
-                    (Some(now), None) if now.well(id) => None,
-                    // The person chose this one: no other in its place.
-                    (Some(now), None) if id.is_some() && unsafe { !now.device.isConnected() } => Some(Why::NoDevice),
-                    _ => m.again(&tell, || Mic::begin(side, id, &to)),
-                };
+                // One that the person chose has no other in its place, but may
+                // come back.
+                let lost = m.look(Instant::now(), |mic| mic.how(id), &tell, || Mic::begin(side, id, &to));
                 if let Some(why) = lost {
                     tell(Caught::Lost(side, why));
                     mic = None;
@@ -596,6 +734,23 @@ mod tests {
         assert!((0.04..1.0).contains(&(Mac.now() - now)));
     }
 
+    fn secs(s: f64) -> Duration {
+        Duration::from_secs_f64(s)
+    }
+
+    /// Looks every half second from `from` to `to`, as `keep` does, until it is
+    /// lost: when, and why.
+    fn looks(k: &mut Kept<f64>, t: Instant, from: f64, to: f64, how: impl Fn(f64, f64) -> How, begin: impl Fn(f64) -> Result<(), Why>) -> Option<(f64, Why)> {
+        let mut at = from;
+        while at < to {
+            if let Some(why) = k.look(t + secs(at), |began| how(at, *began), &|_| {}, || begin(at).map(|_| at)) {
+                return Some((at, why));
+            }
+            at += 0.5;
+        }
+        None
+    }
+
     #[test]
     fn a_device_is_begun_anew_but_not_for_ever() {
         let told = Mutex::new(0);
@@ -603,17 +758,130 @@ mod tests {
             assert!(matches!(c, Caught::NewDevice(1)));
             *told.lock().unwrap() += 1;
         };
-        let mut k = Kept::new(1, "one");
-        assert_eq!(k.again(&tell, || Err(Why::NoDevice)), None, "it may come back");
-        assert_eq!(k.again(&tell, || Ok("two")), None);
+        let t = Instant::now();
+        let mut k = Kept::new(1, MIC, "one");
+        assert_eq!(k.look(t, |_| How::Broke, &tell, || Err(Why::NoDevice)), None, "it may come back");
+        assert_eq!(k.look(t + LOOK, |_| How::Well, &tell, || Ok("two")), None);
         assert_eq!((k.now, *told.lock().unwrap()), (Some("two"), 1), "told once");
-        k.now = None;
-        k.since = Instant::now() - BACK;
-        assert_eq!(k.again(&tell, || Err(Why::NoDevice)), Some(Why::NoDevice));
-        assert_eq!(k.again(&tell, || Err(Why::NoPermission)), Some(Why::NoPermission));
-        for _ in 1..AGAIN {
-            assert_eq!(k.again(&tell, || Ok("again")), None);
+        let mut k = Kept::new(1, MIC, 0.0);
+        assert_eq!(looks(&mut k, t, 1.0, 99.0, |_, _| How::Broke, |_| Err(Why::NoDevice)), Some((4.0, Why::NoDevice)));
+        let mut k = Kept::new(1, MIC, 0.0);
+        assert_eq!(looks(&mut k, t, 1.0, 99.0, |_, _| How::Broke, |_| Err(Why::NoPermission)), Some((1.0, Why::NoPermission)));
+        let mut k = Kept::new(1, MIC, 0.0);
+        let lost = looks(&mut k, t, 1.0, 99.0, |_, _| How::Broke, |_| Ok(())).expect("it can't go on like that");
+        assert!(lost.0 < 10.0 && matches!(lost.1, Why::Failed(_)), "{lost:?}");
+    }
+
+    /// The screen is locked: no display, or a capture that ends at once.
+    #[test]
+    fn the_macs_sound_may_be_away_for_minutes() {
+        let t = Instant::now();
+        let tries = Mutex::new(vec![]);
+        let away = |from: f64, to: f64| {
+            let tries = &tries;
+            move |at: f64| {
+                tries.lock().unwrap().push(at);
+                if (from..to).contains(&at) { Err(Why::NoDevice) } else { Ok(()) }
+            }
+        };
+        let mut k = Kept::new(0, SYSTEM, 0.0);
+        // Away from 100 on, back at 380; the same again.
+        for from in [100.0, 1000.0] {
+            let how = |at: f64, began: f64| if at >= from && began < from { How::Broke } else { How::Well };
+            assert_eq!(looks(&mut k, t, from - 1.0, from + 400.0, how, away(from, from + 280.0)), None);
+            let back = k.now.expect("it is back");
+            assert!((from + 280.0..from + 291.0).contains(&back), "back at {back}");
         }
-        assert!(matches!(k.again(&tell, || Ok("again")), Some(Why::Failed(_))));
+        let n = tries.lock().unwrap().len();
+        assert!((20..100).contains(&n), "tried {n} times");
+        // It doesn't come back.
+        let mut k = Kept::new(0, SYSTEM, 0.0);
+        let lost = looks(&mut k, t, 1.0, 999.0, |_, _| How::Broke, |_| Err(Why::NoDevice)).expect("lost in the end");
+        assert!((300.0..312.0).contains(&lost.0) && lost.1 == Why::NoDevice, "{lost:?}");
+        // It begins each time, but never lasts.
+        let mut k = Kept::new(0, SYSTEM, 0.0);
+        let lost = looks(&mut k, t, 1.0, 999.0, |at, began| if at - began >= 1.0 { How::Broke } else { How::Well }, |_| Ok(())).expect("lost in the end");
+        assert!((300.0..315.0).contains(&lost.0), "{lost:?}");
+        // Without permission there is nothing to wait for.
+        let mut k = Kept::new(0, SYSTEM, 0.0);
+        assert_eq!(looks(&mut k, t, 1.0, 99.0, |_, _| How::Broke, |_| Err(Why::NoPermission)), Some((1.0, Why::NoPermission)));
+    }
+
+    /// Unplugged for a moment. One that isn't the person's choice is there at
+    /// once, as another.
+    #[test]
+    fn a_microphone_may_be_gone_for_a_moment() {
+        let t = Instant::now();
+        let mut k = Kept::new(1, MIC, 0.0);
+        let how = |at: f64, began: f64| if at >= 10.0 && began < 10.0 { How::Broke } else { How::Well };
+        assert_eq!(looks(&mut k, t, 9.0, 60.0, how, |at| if at < 12.0 { Err(Why::NoDevice) } else { Ok(()) }), None);
+        assert_eq!(k.now, Some(12.0));
+    }
+
+    #[test]
+    fn a_microphone_that_sends_nothing_is_begun_anew_once() {
+        let t = Instant::now();
+        // From 10 on nothing comes, whatever is done.
+        let how = |at: f64, began: f64| match at - began.max(10.0) {
+            _ if at < 10.0 => How::Well,
+            quiet if quiet >= QUIET.as_secs_f64() => How::Quiet,
+            _ if began < 10.0 => How::Well,
+            _ => How::Begun,
+        };
+        let mut k = Kept::new(1, MIC, 0.0);
+        let lost = looks(&mut k, t, 1.0, 99.0, how, |_| Ok(())).expect("it goes on in silence for ever");
+        assert!((19.0..22.0).contains(&lost.0) && matches!(lost.1, Why::Failed(_)), "{lost:?}");
+        // Beginning anew helps, each time.
+        let mut k = Kept::new(1, MIC, 0.0);
+        for from in [10.0, 100.0] {
+            let how = |at: f64, began: f64| if at >= from + 5.0 && began < from { How::Quiet } else { How::Well };
+            assert_eq!(looks(&mut k, t, from, from + 60.0, how, |_| Ok(())), None);
+            assert_eq!(k.now, Some(from + 5.0));
+        }
+        // Permission was taken back.
+        let mut k = Kept::new(1, MIC, 0.0);
+        assert_eq!(looks(&mut k, t, 1.0, 99.0, how, |_| Err(Why::NoPermission)), Some((15.0, Why::NoPermission)));
+    }
+
+    /// Also if packets come, but always too late to be heard.
+    #[test]
+    fn a_microphone_is_quiet_without_sound_in_time() {
+        let (to, _from) = std::sync::mpsc::sync_channel(100);
+        let float = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+        let send = |mic: &To, late: f64| mic.sound(&buffer(48000.0, float, 32, 32, 1, &floats(&[0.1; 480]), at(Mac.now() - late)), None);
+        let later = |s: f64| Instant::now() + secs(s);
+        let mic = To::new(1, &to);
+        assert_eq!((mic.how(later(0.0)), mic.how(later(5.1))), (How::Begun, How::Quiet));
+        for (late, how) in [(2.0, How::Begun), (-20.0, How::Begun), (f64::NAN, How::Begun), (0.1, How::Well)] {
+            send(&mic, late);
+            assert_eq!(mic.how(later(0.0)), how, "{late} seconds late");
+        }
+        assert_eq!((mic.how(later(4.0)), mic.how(later(5.1))), (How::Well, How::Quiet));
+        // What is late now doesn't count, though some was in time before.
+        sleep(secs(0.3));
+        send(&mic, 1.0);
+        assert_eq!(mic.how(later(4.8)), How::Quiet);
+    }
+
+    /// macOS says that the capture began when nobody waits any more.
+    #[test]
+    fn what_begins_too_late_is_stopped() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        for begins in [true, false] {
+            let (runs, says) = (Rc::new(Cell::new(false)), RefCell::new(None));
+            let r = runs.clone();
+            // Stopping what doesn't run yet does nothing.
+            let given = begin(|begun| drop(says.replace(Some(begun))), move || r.set(false), || true);
+            assert!(given.is_none());
+            runs.set(begins);
+            says.take().unwrap()((!begins).then(|| Over::Broke(failed("no"))));
+            assert!(!runs.get(), "it goes on listening");
+        }
+        // In time: it is left alone.
+        let stops = Rc::new(Cell::new(0));
+        let s = stops.clone();
+        assert!(matches!(begin(|begun| begun(None), move || s.set(s.get() + 1), || false), Some(None)));
+        assert_eq!(stops.get(), 0);
     }
 }
