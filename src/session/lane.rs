@@ -23,6 +23,8 @@ const CLOSE_TO: f64 = 0.5;
 const SAME: f64 = 0.5;
 /// And times are off by so much anyway.
 const EDGE: f64 = 0.05;
+/// So much of the last sentence that stays is heard again.
+const TAIL: f64 = 1.0;
 /// An engine that had to catch up has written it all down after so long without
 /// a new word.
 const QUIET: Duration = Duration::from_secs(4);
@@ -567,10 +569,10 @@ impl Lane {
     fn hear_again(&self, ear: &mut Ear) -> Result<Trial, Why> {
         let kept = self.recent.first() as f64 / RATE;
         let again = if self.now.is_some() { kept.max(self.secs() - AGAIN) } else { kept };
-        // It hears the rest of a sentence that stays too: what it says of that
+        // It hears the end of a sentence that stays too: what it says of that
         // begins before `from`, unlike a short answer right after it.
         let from = self.not_inside(again);
-        ear.fed = ((again * RATE).round() as usize).clamp(self.recent.first(), self.recent.total);
+        ear.fed = ((again.max(from - TAIL) * RATE).round() as usize).clamp(self.recent.first(), self.recent.total);
         let base = ear.fed as f64 / RATE;
         ear.feed(&self.recent, !self.patient)?;
         Ok(Trial { base, from, since: Instant::now(), words: vec![] })

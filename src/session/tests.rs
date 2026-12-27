@@ -322,6 +322,25 @@ fn a_long_sentence_under_way_is_kept() {
     assert!(text(&got, "很長的一句"), "{got:?}");
 }
 
+/// The language is changed in the middle of a long sentence, of which all so far
+/// stays: the new one hears no more than the end of that, or it would say the
+/// last seconds again.
+#[test]
+fn what_stays_of_a_long_sentence_is_not_heard_again() {
+    let long = Line { speaker: Speaker::Theirs, what: What::Partial("很長的一句".into(), Span { start: 1.0, end: 12.0 }), ..mine(12.0, "", 0.0, 0.0) };
+    let engine = fake(Script { lines: vec![long], ..Script::default() });
+    let input = Input::Samples { theirs: voice(Speaker::Theirs, 60.0), mine: voice(Speaker::Mine, 60.0), realtime: true };
+    let s = Session::start(input, Lang::ZhTw, engine.clone()).unwrap();
+    let mut got = vec![];
+    wait(&s, &mut got, 30.0, |got| got.iter().any(|e| matches!(e, Event::Partial { .. })));
+    s.set_lang(Lang::EnUs);
+    wait(&s, &mut got, 20.0, |got| got.iter().any(|e| matches!(e, Event::Lang { speaker: Speaker::Theirs, .. })));
+    assert!(text(&got, "很長的一句"), "{got:?}");
+    let ears = engine.ears();
+    let from = ears.iter().find(|e| e.lang == Lang::EnUs && e.speaker == Some(Speaker::Theirs)).unwrap().from;
+    assert!((10.9..11.1).contains(&from), "{from}");
+}
+
 /// It is stopped, and the engine doesn't take all the rest at once: what it
 /// makes of the sound it has still comes, and then why there is no more.
 #[test]
