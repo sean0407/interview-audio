@@ -48,14 +48,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Next to the app's own program. A debug build, whose tests and examples are
 /// elsewhere, also looks where it was built; a release build doesn't know that
-/// path, which names who built it.
+/// path. (The crates it is made of still name theirs, with the user's folder, where
+/// they may panic: that is for the app's release settings, `--remap-path-prefix`.)
 fn transcriber() -> Result<PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()).map(|p| p.with_file_name("interview-transcriber"));
     #[cfg(debug_assertions)]
     let built = Some(PathBuf::from(env!("INTERVIEW_TRANSCRIBER")));
     #[cfg(not(debug_assertions))]
     let built = None;
-    [beside, built].into_iter().flatten().find(|p| p.exists()).context("interview-transcriber is missing")
+    let missing = format!("interview-transcriber is missing: it belongs beside the app's own program, at {}", beside.as_ref().map_or("an unknown place".into(), |p| p.display().to_string()));
+    [beside, built].into_iter().flatten().find(|p| p.exists()).context(missing)
 }
 
 /// What the program said.
@@ -351,6 +353,35 @@ mod tests {
         }
         let (secs, why) = told.expect("10 minutes went into a model that hears nothing");
         assert!((180..220).contains(&secs) && why.contains("keep up"), "{secs} seconds: {why}");
+    }
+
+    /// Its input is closed, or can't be as nobody takes the sound: it ends by
+    /// itself, though the model never answers.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn it_ends_although_its_model_is_stuck() {
+        if !can_run() {
+            return;
+        }
+        let ends = |secs: usize| {
+            let mut child = Command::new(transcriber().unwrap()).arg("stuck").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+            let mut input = child.stdin.take().unwrap();
+            std::thread::spawn(move || drop(input.write_all(&vec![0; secs * 48000 * 4])));
+            (secs, child)
+        };
+        let mut left = vec![ends(5), ends(30)];
+        let t = Instant::now();
+        while !left.is_empty() && t.elapsed() < Duration::from_secs(60) {
+            left.retain_mut(|(_, child)| child.try_wait().unwrap().is_none());
+            sleep(Duration::from_millis(50));
+        }
+        let stay: Vec<usize> = left.iter().map(|l| l.0).collect();
+        left.iter_mut().for_each(|(_, child)| {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        assert!(stay.is_empty(), "still there after a minute, with so many seconds of sound: {stay:?}");
+        assert!(t.elapsed() > Duration::from_secs(10), "a slow model needs a moment");
     }
 
     /// Also if nothing reads what it says, so that nothing cleans up later.

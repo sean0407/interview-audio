@@ -836,7 +836,9 @@ fn listen(input: Input, secs: u64) -> Vec<Event> {
 ///    its pauses. 2. The mark for the microphone and for the screen shows while
 ///    it runs, and is gone 2 seconds after "stopped". 3. The video's words are
 ///    `Theirs`, yours `Mine`; the video's don't show up as `Mine` too after the first
-///    seconds.
+///    seconds. 4. Once more: after 10 seconds lock the screen (Control-Command-Q)
+///    for 5 seconds, unlock it and let the video play on. Its words must come
+///    again; note it down if `Theirs` is `Lost` instead, and why (`NoPermission`?).
 #[test]
 #[ignore = "opens the microphone and the Mac's sound: by hand, see above"]
 fn device_a_call() {

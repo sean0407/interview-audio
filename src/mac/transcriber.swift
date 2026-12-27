@@ -16,18 +16,25 @@
 //   nomodel             there is none for this language, and it ends
 //   error TEXT          why it ends
 //
-// It ends when its input does, or the program that started it.
+// It ends when its input does, or the program that started it; also if the model
+// is stuck then.
 
 import AVFoundation
 import Foundation
 import Speech
 
 let lock = NSLock()
+/// Lines written and pieces of sound taken by the model: it isn't stuck while
+/// this goes up. Under `lock`.
+nonisolated(unsafe) var moves = 0
 
 func emit(_ parts: String...) {
     // A text is one line, whatever is in it.
     let line = parts.map { $0.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline || $0 == "\t" }).joined(separator: " ") }
-    lock.withLock { FileHandle.standardOutput.write(Data((line.joined(separator: "\t") + "\n").utf8)) }
+    lock.withLock {
+        moves += 1
+        FileHandle.standardOutput.write(Data((line.joined(separator: "\t") + "\n").utf8))
+    }
 }
 
 struct Failure: LocalizedError {
@@ -57,6 +64,13 @@ final class Backlog: @unchecked Sendable {
     private var asks: CheckedContinuation<AnalyzerInput?, Never>?
     private var over = false
 
+    /// The model has to do something: sound can't get on, or no more comes.
+    var presses: Bool {
+        changed.lock()
+        defer { changed.unlock() }
+        return over || waiting.count >= most
+    }
+
     /// Pieces of 0.1 s.
     private let most = 100
 
@@ -81,7 +95,8 @@ final class Backlog: @unchecked Sendable {
 
     /// For one that asks at a time. Nil at the end.
     func next() async -> AnalyzerInput? {
-        await withCheckedContinuation { asked in
+        lock.withLock { moves += 1 }
+        return await withCheckedContinuation { asked in
             changed.lock()
             if waiting.isEmpty && !over {
                 asks = asked
@@ -110,6 +125,7 @@ final class Input: @unchecked Sendable {
     }
 
     func run() {
+        endIfStuck(sink)
         let frames = 4800  // 0.1 s
         var any = false
         while true {
@@ -146,6 +162,23 @@ final class Input: @unchecked Sendable {
     }
 }
 
+/// Ends the program once the model has done nothing for 15 seconds although it
+/// had to. One that works writes a line or takes sound many times a second then.
+func endIfStuck(_ sink: Backlog) {
+    Thread {
+        var (last, idle) = (-1, 0)
+        // Counted, not timed: a Mac that sleeps is no reason.
+        while idle < 30 {
+            Thread.sleep(forTimeInterval: 0.5)
+            let now = lock.withLock { moves }
+            idle = sink.presses && now == last ? idle + 1 : 0
+            last = now
+        }
+        emit("error", "the model is stuck")
+        exit(1)
+    }.start()
+}
+
 /// Fetches what the language needs, if it isn't here.
 func fetch(_ transcriber: SpeechTranscriber) async throws {
     guard let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) else { return }
@@ -167,7 +200,7 @@ func run() async throws {
             emit("ready")
             let pcm = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
             try Input(to: pcm, sink: Backlog()).run()
-            return
+            try await Task.sleep(for: .seconds(3600))
         }
     #endif
     guard SpeechTranscriber.isAvailable, let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: wanted)) else {

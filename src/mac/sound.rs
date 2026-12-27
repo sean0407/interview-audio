@@ -727,11 +727,17 @@ mod tests {
     fn times_are_on_the_hosts_clock() {
         // SAFETY: plain calls.
         let host = unsafe { CMClock::host_time_clock() };
+        let before = Instant::now();
         let now = Mac.now();
+        let after = Instant::now();
         let b = buffer(48000.0, kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, 32, 32, 1, &floats(&[0.0; 4]), at(now));
         assert!((read(&b, Some(&host)).unwrap().unwrap().at - now).abs() < 1e-6);
         sleep(Duration::from_millis(50));
-        assert!((0.04..1.0).contains(&(Mac.now() - now)));
+        // It goes as fast as any other clock, however busy the Mac is.
+        let least = after.elapsed().as_secs_f64();
+        let passed = Mac.now() - now;
+        let most = before.elapsed().as_secs_f64();
+        assert!(least - 0.001 <= passed && passed <= most + 0.001, "{least} {passed} {most}");
     }
 
     fn secs(s: f64) -> Duration {

@@ -76,6 +76,7 @@ pub enum Heard { Downloading, Ready, Partial(String, Span), Final(String, Span),
 - `Session` 的收音要留一個能注入假來源的內部入口，`Call` 與 `Room` 從收音到 `Event` 的整段接線用它測；一路 `Lost`、換裝置、停止時收音 2 秒內結束都要測到。
 - `engine::apple()` 用另外的小程式 `interview-transcriber`（Swift，`build.rs` 在 macOS 編譯，放在執行檔旁邊；App 打包時要放進去並簽章）。輸入關閉時一定要自己結束，沒收過聲音也一樣，主程式當掉也不能殘留。沒有模型要回 `NoModel`，和其他失敗分開。
 - `engine::apple()` 的文字要和 OpenWhy 上場版逐字相同（只正規化空白），包括它固定改的簡繁用字。用經歷卡、職缺修正術語不屬於這裡，由各 App 對 `Partial`、`Final` 的文字處理，`Engine::open` 不變。
+- 已知限制：系統聲音中斷後重試的期間（最長 5 分鐘）沒有任何事件。鎖屏時 macOS 若回「沒有權限」會直接 `Lost`，尚未在真裝置確認。
 - 權限與麥克風（兩個 App 開場前的檢查畫面用）：
 ```rust
 pub enum Device { Microphone, SystemSound }
