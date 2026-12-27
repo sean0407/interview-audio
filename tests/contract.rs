@@ -1246,30 +1246,39 @@ mod 介面 {
     /// Words that only come after it took over, though of the time before.
     #[test]
     fn set_lang_that_takes_over_late_puts_later_words_where_they_were_said() {
-        let engine = fake(Script {
-            lines: vec![
-                said(THEIRS, ZH, 1.5, "old", 0.4, 1.4),
-                // All of it before the old words end.
-                said(THEIRS, EN, 7.0, "gone", 0.4, 1.2),
-                // Across that end.
-                said(THEIRS, EN, 7.0, "over", 1.1, 1.65),
-                said(THEIRS, EN, 7.0, "a", 2.0, 2.5),
-                said(THEIRS, EN, 7.0, "b", 3.0, 3.5),
-                said(THEIRS, EN, 7.0, "c", 5.0, 5.5),
-            ],
-            catch_up_timeout: Some(Duration::from_millis(2500)),
-            ..Script::default()
-        });
-        let mut r = run(&engine, 9.0);
-        r.late = true;
-        r.until_final("old");
-        r.session.set_lang(EN);
-        r.until("Lang for them", |g| lang_of(g, THEIRS).is_some());
-        r.until_final("c");
-        let got = r.stop();
-        assert_eq!(texts(&got, THEIRS), ["old", "over", "a", "b", "c"], "{got:?}");
-        for (text, a, b) in [("over", 1.4, 1.65), ("a", 2.0, 2.5), ("b", 3.0, 3.5), ("c", 5.0, 5.5)] {
-            at(&got, text, a, b);
+        // The old words end at 1.4. A sentence that goes on for only 0.3
+        // seconds after that is the same one; one that goes on for 0.8 is not.
+        for (across, sent) in [(1.7, false), (2.2, true)] {
+            let engine = fake(Script {
+                lines: vec![
+                    said(THEIRS, ZH, 1.5, "old", 0.4, 1.4),
+                    // All of it before the old words end.
+                    said(THEIRS, EN, 7.0, "gone", 0.4, 1.0),
+                    said(THEIRS, EN, 7.0, "over", 1.1, across),
+                    said(THEIRS, EN, 7.0, "a", 2.3, 2.8),
+                    said(THEIRS, EN, 7.0, "b", 3.0, 3.5),
+                    said(THEIRS, EN, 7.0, "c", 5.0, 5.5),
+                ],
+                catch_up_timeout: Some(Duration::from_millis(2500)),
+                ..Script::default()
+            });
+            let mut r = run(&engine, 9.0);
+            r.late = true;
+            r.until_final("old");
+            r.session.set_lang(EN);
+            r.until("Lang for them", |g| lang_of(g, THEIRS).is_some());
+            r.until_final("c");
+            let got = r.stop();
+            let mut want = vec!["old", "a", "b", "c"];
+            if sent {
+                want.insert(1, "over");
+                // It starts where the old words end.
+                at(&got, "over", 1.4, across);
+            }
+            assert_eq!(texts(&got, THEIRS), want, "{got:?}");
+            for (text, a, b) in [("a", 2.3, 2.8), ("b", 3.0, 3.5), ("c", 5.0, 5.5)] {
+                at(&got, text, a, b);
+            }
         }
     }
 
