@@ -15,7 +15,5 @@ jobs:
       - shell: bash
         run: |
           cargo test --locked --test probe -- --nocapture 2>&1 | grep PROBE
-          t=a_side_that_hangs_while_opening_holds_nothing_up
-          for i in 1 2 3 4 5; do echo "=== alone $i"; cargo test --locked --lib -- $t --nocapture 2>&1 | grep -E "PROBE|^test |panicked|^assert|^[0-9.]+m?s" || true; done
-          for i in 1 2 3 4 5 6; do echo "=== all $i"; cargo test --locked --lib -- --nocapture > all.log 2>&1 || true; grep -E "PROBE|FAILED|panicked|^[0-9.]+m?s|never|test result" all.log || true; done
-          echo "=== one after another"; cargo test --locked --lib -- --test-threads=1 --nocapture > all.log 2>&1 || true; grep -E "PROBE|FAILED|panicked|test result" all.log || true
+          for i in 1 2 3; do echo "=== all $i"; cargo test --locked --lib -- --nocapture > all.log 2>&1 || true; grep -E "PROBE|FAILED|^[0-9.]+m?s|test result" all.log | grep -v loop || true; done
+          for i in 1 2 3; do echo "=== at most 3 threads $i"; cargo test --locked --lib -- --test-threads=3 --nocapture > all.log 2>&1 || true; grep -E "PROBE|FAILED|^[0-9.]+m?s|test result" all.log | grep -v loop || true; done

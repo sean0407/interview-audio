@@ -74,6 +74,7 @@ struct Probe(Option<Instant>);
 
 impl Probe {
     fn new(shared: &Arc<Shared>, t: Instant) -> Probe {
+        Probe::watch();
         if std::thread::current().name().is_some_and(|n| n.contains("hangs_while_opening")) {
             *lock(&PROBED) = (Arc::as_ptr(shared) as usize, Some(t));
         }
@@ -89,6 +90,38 @@ impl Probe {
         if let Some(t) = self.0 {
             eprintln!("PROBE {:8.1} ms {what}", t.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+
+    /// Every 50 ms a new thread, from the first of the tests on: when, and how
+    /// long until it runs. And how long it then takes to be through.
+    fn watch() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            std::thread::spawn(|| {
+                let zero = Instant::now();
+                let (tx, rx) = channel::<(f64, f64, f64)>();
+                std::thread::spawn(move || {
+                    let mut all: Vec<_> = vec![];
+                    while zero.elapsed() < Duration::from_secs(14) {
+                        all.extend(rx.recv_timeout(Duration::from_millis(100)));
+                    }
+                    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let slow: Vec<_> = all.iter().filter(|a| a.1 > 250.0).step_by(4).collect();
+                    eprintln!("PROBE watch: {} threads, {} began after more than 250 ms; every 4th (at s, began after ms, 1 ms of work took ms): {slow:.0?}", all.len(), all.iter().filter(|a| a.1 > 250.0).count());
+                });
+                while zero.elapsed() < Duration::from_secs(13) {
+                    let (t, tx) = (Instant::now(), tx.clone());
+                    std::thread::spawn(move || {
+                        let began = t.elapsed();
+                        let w = Instant::now();
+                        let mut x = 0u64;
+                        (0..20_000u64).for_each(|i| x = std::hint::black_box(x + i));
+                        let _ = tx.send(((t - zero).as_secs_f64(), began.as_secs_f64() * 1000.0, w.elapsed().as_secs_f64() * 1000.0));
+                    });
+                    sleep(Duration::from_millis(50));
+                }
+            });
+        });
     }
 
     /// How long a thread that only sleeps 5 ms at a time is away.
