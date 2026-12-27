@@ -16,6 +16,8 @@ type Hears = fn(f64) -> f32;
 
 struct Made {
     born: Instant,
+    /// When the session asked for the time first: it begins there.
+    t0: OnceLock<f64>,
     system: Hears,
     mic: Hears,
     /// What else happens, and when.
@@ -25,6 +27,10 @@ struct Made {
     missing: Missing,
     /// `listen` takes so long.
     slow: Duration,
+    /// And so long until the first sound.
+    late: Duration,
+    /// It says `Ok` whatever is missing.
+    says_ok: bool,
     listens: AtomicUsize,
     state: Arc<State>,
 }
@@ -54,12 +60,15 @@ fn level(speaker: Speaker, secs: f64) -> f32 {
 fn made() -> Made {
     Made {
         born: Instant::now(),
+        t0: OnceLock::new(),
         system: |t| level(Speaker::Theirs, t),
         mic: |t| level(Speaker::Mine, t),
         then: Mutex::default(),
         until: f64::INFINITY,
         missing: vec![],
         slow: Duration::ZERO,
+        late: Duration::ZERO,
+        says_ok: false,
         listens: AtomicUsize::new(0),
         state: Arc::default(),
     }
@@ -67,17 +76,21 @@ fn made() -> Made {
 
 impl Devices for Made {
     fn now(&self) -> f64 {
-        UP + self.born.elapsed().as_secs_f64()
+        let now = UP + self.born.elapsed().as_secs_f64();
+        self.t0.get_or_init(|| now);
+        now
     }
 
     fn listen(&self, wanted: Wanted, to: SyncSender<Caught>) -> Result<(Box<dyn Send>, Missing)> {
-        // `listen` comes right after the session took the time.
-        let start = self.now();
+        sleep(self.late);
+        // Nothing is heard before that, but what is then said has its time.
+        let first = self.now();
+        let start = self.t0.get().copied().unwrap_or(first);
         self.listens.fetch_add(1, SeqCst);
         *lock(&self.state.wanted) = Some(wanted.clone());
         sleep(self.slow);
         let sides: Vec<(usize, Hears)> = wanted.system.map(|s| (s, self.system)).into_iter().chain(wanted.mic.map(|m| (m.0, self.mic))).collect();
-        if self.missing.len() == sides.len() {
+        if self.missing.len() == sides.len() && !self.says_ok {
             bail!("no device at all");
         }
         let missing = self.missing.clone();
@@ -87,7 +100,7 @@ impl Devices for Made {
         let mut then = std::mem::take(&mut *lock(&self.then));
         let (born, until) = (self.born, self.until);
         std::thread::spawn(move || {
-            let mut sent = 0;
+            let mut sent = ((first - start) * RATE) as usize;
             while stopped.recv_timeout(Duration::from_millis(10)) == Err(RecvTimeoutError::Timeout) {
                 let now = UP + born.elapsed().as_secs_f64() - start;
                 if now >= until {
@@ -161,8 +174,18 @@ fn ended_within(devices: &Made, since: Instant, limit: Duration) {
 
 #[test]
 fn a_call_has_both_sides_apart_and_on_time() {
+    call(Duration::ZERO);
+}
+
+/// On a slow computer the first sound comes well after the session began.
+#[test]
+fn a_call_whose_devices_begin_late_is_on_time_too() {
+    call(Duration::from_millis(300));
+}
+
+fn call(late: Duration) {
     let e = engine(vec![says(Speaker::Theirs, 1.0, "你好"), says(Speaker::Mine, 2.0, "謝謝你今天的時間")]);
-    let (s, d) = listen(Input::Call { mic: Some("that one".into()) }, e.clone(), made());
+    let (s, d) = listen(Input::Call { mic: Some("that one".into()) }, e.clone(), Made { late, ..made() });
     let s = s.unwrap();
     let mut got = until(&s, |g| finals(g).len() == 2);
     got.extend(s.stop());
@@ -261,7 +284,13 @@ fn without_any_device_or_engine_it_doesnt_start() {
     // No device.
     let e = engine(vec![]);
     let missing = vec![(0, Why::NoPermission), (1, Why::NoDevice)];
-    assert!(listen(CALL, e.clone(), Made { missing, ..made() }).0.is_err());
+    for says_ok in [false, true] {
+        let t = Instant::now();
+        let (s, d) = listen(CALL, e.clone(), Made { missing: missing.clone(), says_ok, ..made() });
+        let why = s.err().expect("nothing is there").to_string();
+        assert!(why.contains("no device at all") || why.contains("NoPermission"), "it doesn't say why: {why}");
+        ended_within(&d, t, Duration::from_secs(1));
+    }
     assert!(listen(Input::Room { mic: None }, e.clone(), Made { missing: vec![(0, Why::NoDevice)], ..made() }).0.is_err());
     assert_eq!(e.opens(), 0);
     // No engine, or none for the side that is there: it doesn't go on listening.
@@ -308,19 +337,28 @@ fn it_stops_listening_within_2_seconds() {
     }
 }
 
+/// By what an app calls, with these devices in the place of the computer's.
 #[test]
 fn nothing_is_opened_before_start() {
-    let (e, d) = (engine(vec![]), made());
-    let _input = CALL;
+    let (e, d) = (engine(vec![]), Arc::new(made()));
+    MADE_UP.set(Some(d.clone()));
+    let opened = || (d.listens.load(SeqCst), e.opens());
+    // What an app does before.
+    let _ = (crate::access(crate::Device::Microphone), crate::access(crate::Device::SystemSound), crate::microphones());
+    let inputs = [CALL, Input::Room { mic: None }];
     sleep(Duration::from_millis(300));
-    assert_eq!((d.listens.load(SeqCst), e.opens()), (0, 0));
-    // Nor by samples, which come from none; here even the real ones say no.
-    let s = Session::start(Input::Samples { theirs: voice(Speaker::Theirs, 0.5), mine: vec![], realtime: true }, Lang::ZhTw, e.clone()).unwrap();
-    s.stop();
-    assert_eq!(d.listens.load(SeqCst), 0);
-    let (s, d) = listen(CALL, e, d);
-    s.unwrap().stop();
-    assert_eq!(d.listens.load(SeqCst), 1);
+    assert_eq!(opened(), (0, 0));
+    // Samples come from no device.
+    let samples = Input::Samples { theirs: voice(Speaker::Theirs, 0.5), mine: vec![], realtime: true };
+    crate::Session::start(samples, Lang::ZhTw, e.clone()).unwrap().stop();
+    assert_eq!(opened(), (0, 2));
+    for (i, input) in inputs.into_iter().enumerate() {
+        let s = crate::Session::start(input, Lang::ZhTw, e.clone()).unwrap();
+        assert_eq!(d.listens.load(SeqCst), i + 1, "that opens them, once");
+        s.stop();
+        assert_eq!(d.listens.load(SeqCst), i + 1);
+    }
+    MADE_UP.set(None);
 }
 
 // ---- the sound itself ----

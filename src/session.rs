@@ -398,8 +398,18 @@ fn play(shared: &Shared, sinks: &mut Vec<Sink>, theirs: &[f32], mine: &[f32], t0
     *sinks = feed.sinks;
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's devices, for what it starts on its thread.
+    static MADE_UP: std::cell::RefCell<Option<Arc<dyn Devices>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The computer's own.
 fn devices() -> Result<Arc<dyn Devices>> {
+    #[cfg(test)]
+    if let Some(made_up) = MADE_UP.with_borrow(|d| d.clone()) {
+        return Ok(made_up);
+    }
     // A test never listens to the person at the computer.
     #[cfg(target_os = "macos")]
     if !cfg!(test) {
