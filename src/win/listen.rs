@@ -158,9 +158,6 @@ pub(super) trait Listening {
 /// Windows, or a test's.
 pub(super) trait Computer: Send + Sync + 'static {
     type Listening: Listening;
-    /// Whatever a thread needs before it asks for anything else.
-    type Thread;
-    fn thread(&self) -> Self::Thread;
     /// Seconds. It goes on while the computer sleeps.
     fn clock(&self) -> f64;
     /// Whether this app may use the microphone.
@@ -486,8 +483,6 @@ fn listen_for<C: Computer>(computer: Arc<C>, awake: Arc<Awake>, wanted: Wanted, 
 
 /// Listens until `ending`. First it tells, once, whether it can.
 fn keep<C: Computer>(computer: Arc<C>, awake: Arc<Awake>, side: usize, what: What, to: SyncSender<Caught>, ending: &dyn Fn() -> bool, first: Sender<Result<(), Why>>) {
-    // Dropped last: the devices need it.
-    let _thread = computer.thread();
     let mut side = match Side::begin(computer, awake, side, what, to, Instant::now()) {
         Ok(side) => side,
         Err(why) => {

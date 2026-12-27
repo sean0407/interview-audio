@@ -21,6 +21,16 @@ fn access_is_told_at_once_and_stays() {
     assert_ne!(access(Device::SystemSound), Access::NotAsked, "a Mac can't tell, Windows never asks");
 }
 
+/// Threads come and go; what one looked at mustn't be needed by the next.
+#[test]
+fn any_thread_may_look() {
+    for _ in 0..20 {
+        let look = || (access(Device::Microphone), microphones());
+        let there: Vec<_> = (0..4).map(|_| std::thread::spawn(look)).collect();
+        there.into_iter().for_each(|t| assert_eq!(t.join().expect("it crashed"), look()));
+    }
+}
+
 /// There may be none: a computer in the cloud.
 #[test]
 fn microphones_are_listed_without_permission() {

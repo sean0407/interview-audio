@@ -87,8 +87,6 @@ struct Shared(Arc<Made>);
 
 impl Computer for Shared {
     type Listening = Open;
-    type Thread = ();
-    fn thread(&self) {}
 
     fn clock(&self) -> f64 {
         self.0.set(|s| s.now)

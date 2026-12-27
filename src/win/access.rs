@@ -10,13 +10,14 @@ use windows::Win32::System::Com::STGM_READ;
 use windows::core::h;
 
 use super::listen::{self, Fault, Usual};
-use super::wasapi::{Com, devices, said, text, usual};
+use super::wasapi::{com, devices, said, text, usual};
 use crate::{Access, Device, Microphone};
 
 /// How long the person may take to answer.
 const ANSWER: Duration = Duration::from_secs(60);
 
 fn capability() -> windows::core::Result<AppCapability> {
+    com();
     AppCapability::Create(h!("microphone"))
 }
 
@@ -30,16 +31,12 @@ pub(crate) fn access(device: Device) -> Access {
     match device {
         // Windows has no permission for it.
         Device::SystemSound => Access::Granted,
-        Device::Microphone => {
-            let _com = Com::new();
-            may()
-        }
+        Device::Microphone => may(),
     }
 }
 
 pub(crate) fn ask(device: Device) -> Access {
     if device == Device::Microphone && access(device) == Access::NotAsked {
-        let _com = Com::new();
         if let Ok(asking) = capability().and_then(|c| c.RequestAccessAsync()) {
             let t = Instant::now();
             // 0: it still asks.
@@ -52,7 +49,6 @@ pub(crate) fn ask(device: Device) -> Access {
 }
 
 pub(crate) fn microphones() -> Vec<Microphone> {
-    let _com = Com::new();
     list().unwrap_or_default()
 }
 

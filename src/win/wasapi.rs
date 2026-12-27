@@ -1,13 +1,12 @@
 //! WASAPI, as `listen` asks for it. Sound is copied out of Windows' buffer and
 //! goes nowhere but on.
 
-use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Once};
 
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::core::{Error, GUID, HSTRING, PWSTR};
 
@@ -45,32 +44,18 @@ pub(super) fn said(e: Error) -> Fault {
     fault(e.code().0 as u32, e.message())
 }
 
-/// While it lives this thread may use COM. A thread of windows has it already,
-/// in another way that does as well.
-pub(super) struct Com {
-    ours: bool,
-    /// It stays on its thread.
-    _here: PhantomData<*const ()>,
-}
-
-impl Com {
-    pub fn new() -> Com {
-        // SAFETY: a plain call; undone once if it did something.
-        Com { ours: unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok(), _here: PhantomData }
-    }
-}
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        if self.ours {
-            // SAFETY: whatever was made on this thread is gone by now.
-            unsafe { CoUninitialize() };
-        }
-    }
+/// Every thread may use COM from here on, but for one of windows, which has it
+/// in another way that does as well. Never undone: the `windows` crate keeps
+/// objects that would point to nothing after that.
+pub(super) fn com() {
+    static ONCE: Once = Once::new();
+    // SAFETY: a plain call.
+    ONCE.call_once(|| drop(unsafe { CoIncrementMTAUsage() }));
 }
 
 pub(super) fn devices() -> Result<IMMDeviceEnumerator, Fault> {
-    // SAFETY: a plain call, on a thread with `Com`.
+    com();
+    // SAFETY: a plain call.
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(said)
 }
 
@@ -101,11 +86,6 @@ struct This;
 
 impl Computer for This {
     type Listening = Stream;
-    type Thread = Com;
-
-    fn thread(&self) -> Com {
-        Com::new()
-    }
 
     fn clock(&self) -> f64 {
         clock()
@@ -232,7 +212,6 @@ mod tests {
     /// For a computer in the cloud. Where there is a device nothing is opened.
     #[test]
     fn this_computer_without_devices_says_so() {
-        let _com = Com::new();
         let there: Vec<_> = [Usual::Microphone, Usual::Calls, Usual::Sound].map(usual).into_iter().collect();
         println!("devices here: {:?}; the microphone is {:?}", there.iter().map(|d| d.as_ref().map(|_| "one")).collect::<Vec<_>>(), may());
         if there.iter().any(|d| d.is_ok()) {
