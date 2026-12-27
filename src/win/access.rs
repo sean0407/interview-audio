@@ -72,3 +72,23 @@ fn name(device: &IMMDevice) -> Option<String> {
     // SAFETY: plain calls; the value lets go of its text itself.
     unsafe { Some(device.OpenPropertyStore(STGM_READ).ok()?.GetValue(&PKEY_Device_FriendlyName).ok()?.to_string()) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nothing is checked: what Windows says differs from one to the other.
+    #[test]
+    fn what_windows_says_of_the_permission() {
+        let one = || capability().and_then(|c| c.CheckAccess()).map(|s| s.0).map_err(|e| e.code().0);
+        let row = || (0..12).map(|_| one()).collect::<Vec<_>>();
+        println!("one after the other: {:?}", row());
+        sleep(Duration::from_millis(500));
+        println!("half a second later: {:?}", row());
+        let kept = capability();
+        println!("the same one asked again: {:?}", (0..12).map(|_| kept.as_ref().map(|c| c.CheckAccess().map(|s| s.0).map_err(|e| e.code().0)).ok()).collect::<Vec<_>>());
+        let many: Vec<_> = (0..4).map(|_| std::thread::spawn(row)).collect();
+        many.into_iter().for_each(|t| println!("at once: {:?}", t.join().unwrap()));
+        println!("after that: {:?}", row());
+    }
+}
