@@ -1,5 +1,6 @@
 //! What Windows lets this app listen to, and the microphones there are.
 
+use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,9 @@ use crate::{Access, Device, Microphone};
 /// How long the person may take to answer.
 const ANSWER: Duration = Duration::from_secs(60);
 
+/// AppCapabilityAccessStatus::Allowed
+const ALLOWED: i32 = 4;
+
 fn capability() -> windows::core::Result<AppCapability> {
     com();
     AppCapability::Create(h!("microphone"))
@@ -24,7 +28,11 @@ fn capability() -> windows::core::Result<AppCapability> {
 /// Whether this app may use the microphone, by Windows' settings. If they can't
 /// be read, opening it tells.
 pub(super) fn may() -> Access {
-    capability().and_then(|c| c.CheckAccess()).map_or(Access::Granted, |status| listen::may(status.0))
+    // One at a time: asked by several at once Windows gives wrong answers.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(capability) = capability() else { return Access::Granted };
+    listen::sure(|| capability.CheckAccess().map_or(ALLOWED, |status| status.0), || sleep(Duration::from_millis(10)))
 }
 
 pub(crate) fn access(device: Device) -> Access {
@@ -71,24 +79,4 @@ fn list() -> Result<Vec<Microphone>, Fault> {
 fn name(device: &IMMDevice) -> Option<String> {
     // SAFETY: plain calls; the value lets go of its text itself.
     unsafe { Some(device.OpenPropertyStore(STGM_READ).ok()?.GetValue(&PKEY_Device_FriendlyName).ok()?.to_string()) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Nothing is checked: what Windows says differs from one to the other.
-    #[test]
-    fn what_windows_says_of_the_permission() {
-        let one = || capability().and_then(|c| c.CheckAccess()).map(|s| s.0).map_err(|e| e.code().0);
-        let row = move || (0..12).map(|_| one()).collect::<Vec<_>>();
-        println!("one after the other: {:?}", row());
-        sleep(Duration::from_millis(500));
-        println!("half a second later: {:?}", row());
-        let kept = capability();
-        println!("the same one asked again: {:?}", (0..12).map(|_| kept.as_ref().map(|c| c.CheckAccess().map(|s| s.0).map_err(|e| e.code().0)).ok()).collect::<Vec<_>>());
-        let many: Vec<_> = (0..4).map(|_| std::thread::spawn(row)).collect();
-        many.into_iter().for_each(|t| println!("at once: {:?}", t.join().unwrap()));
-        println!("after that: {:?}", row());
-    }
 }

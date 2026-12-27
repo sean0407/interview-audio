@@ -5,7 +5,7 @@
 //! Each side has a thread of its own: opening one device may take long, and
 //! what is not read within half a second is too late for the timeline.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel};
@@ -33,6 +33,8 @@ const BEGIN: Duration = Duration::from_secs(7);
 /// A microphone sends sound all the time, also silence. After this long without
 /// something is wrong with it.
 const QUIET: Duration = Duration::from_secs(5);
+/// Permission has to be gone for so long until that is believed.
+const SURE: Duration = Duration::from_millis(500);
 /// Dropping a capture takes at most 2 seconds, however long Windows takes.
 const END: Duration = Duration::from_millis(1700);
 /// Packets that wait here while nobody takes them, about 5 seconds, on top of
@@ -168,12 +170,25 @@ pub(super) trait Computer: Send + Sync + 'static {
 }
 
 /// AppCapabilityAccessStatus
-pub(super) fn may(status: i32) -> Access {
+fn may(status: i32) -> Access {
     match status {
         4 => Access::Granted,
         3 => Access::NotAsked,
         _ => Access::Denied,
     }
+}
+
+/// `ask` gives an AppCapabilityAccessStatus. Asked by several at once Windows
+/// says now and then that the person wasn't asked yet, though they were: that is
+/// only believed if it stays so.
+pub(super) fn sure(mut ask: impl FnMut() -> i32, wait: impl Fn()) -> Access {
+    for _ in 0..4 {
+        match may(ask()) {
+            Access::NotAsked => wait(),
+            answer => return answer,
+        }
+    }
+    may(ask())
 }
 
 // ---- time ----
@@ -264,6 +279,8 @@ struct Ears<L> {
     /// One for each.
     ears: Vec<Ear<L>>,
     fault: Option<Fault>,
+    /// Since when there is no permission.
+    denied: Cell<Option<Instant>>,
     /// When sound came last, or it began; and whether any did.
     came: (Instant, bool),
     /// With two of them: until when the one for calls is heard and not the
@@ -286,7 +303,7 @@ impl<L: Listening> Ears<L> {
             Ok(Ear { layout: layout(wave)?, rate: wave.rate.into(), listening, times: Times::default() })
         };
         let ears = ids.iter().map(open).collect::<Result<Vec<_>, Why>>()?;
-        Ok(Ears { ids, ears, fault: None, came: (t, false), call: f64::NEG_INFINITY })
+        Ok(Ears { ids, ears, fault: None, denied: Cell::default(), came: (t, false), call: f64::NEG_INFINITY })
     }
 
     /// All that has come, for `to`.
@@ -328,7 +345,10 @@ impl<L: Listening> Ears<L> {
     fn how<C: Computer<Listening = L>>(&self, computer: &C, what: &What, t: Instant) -> How {
         let microphone = matches!(what, What::Microphone(_));
         // Without it Windows may hand over silence instead of an error.
-        if self.fault == Some(Fault::Denied) || (microphone && computer.may() != Access::Granted) {
+        let denied = microphone && computer.may() != Access::Granted;
+        self.denied.set(if denied { self.denied.get().or(Some(t)) } else { None });
+        let sure = self.denied.get().is_some_and(|since| t.saturating_duration_since(since) >= SURE);
+        if sure || self.fault == Some(Fault::Denied) {
             return How::ForGood(Why::NoPermission);
         }
         let others = match what.ids(computer) {

@@ -432,20 +432,43 @@ fn another_program_with_the_device_to_itself_is_told() {
 }
 
 #[test]
-fn permission_that_is_taken_back_is_told_at_once() {
+fn permission_that_is_taken_back_is_told_soon() {
     let made = made();
     let mut r = run(&made, USUAL).unwrap();
     assert_eq!(r.on(1.0, talks), None);
     made.set(|s| s.may = Access::Denied);
     // Windows goes on, with silence.
     let (at, why) = r.on(60.0, |made, _| made.hears(MIC, 0.0)).expect("nobody says so");
-    assert!(at < 1.2 && why == Why::NoPermission, "{at}: {why:?}");
+    assert!(at < 1.7 && why == Why::NoPermission, "{at}: {why:?}");
     // What the computer plays needs none.
     let mut r = run(&made, What::Playing).unwrap();
     assert_eq!(r.on(1.0, |_, _| {}), None);
     // Windows refuses, whatever it said before.
     made.device(MUSIC, |d| d.broke = Some(Fault::Denied));
     assert_eq!(r.on(1.0, |_, _| {}).map(|l| l.1), Some(Why::NoPermission));
+}
+
+/// Windows was seen to give a wrong answer now and then.
+#[test]
+fn one_wrong_answer_doesnt_lose_the_microphone() {
+    let made = made();
+    let mut r = run(&made, USUAL).unwrap();
+    for _ in 0..5 {
+        made.set(|s| s.may = Access::NotAsked);
+        assert_eq!(r.on(0.3, talks), None);
+        made.set(|s| s.may = Access::Granted);
+        assert_eq!(r.on(0.3, talks), None);
+    }
+    let got = r.got();
+    assert_eq!((packets(&got).len(), renewed(&got)), (300, 0));
+    let answers = |says: &[i32]| {
+        let mut left = says.iter();
+        (sure(|| *left.next().expect("asked too often"), || {}), left.len())
+    };
+    assert_eq!(answers(&[4, 3]), (Access::Granted, 1), "that is believed");
+    assert_eq!(answers(&[3, 3, 4, 3]), (Access::Granted, 1));
+    assert_eq!(answers(&[3, 2, 3]), (Access::Denied, 1));
+    assert_eq!(answers(&[3; 5]), (Access::NotAsked, 0));
 }
 
 /// Opening it could make Windows ask the person.

@@ -27,7 +27,7 @@ fn any_thread_may_look() {
     for _ in 0..20 {
         let look = || (access(Device::Microphone), microphones());
         let there: Vec<_> = (0..4).map(|_| std::thread::spawn(look)).collect();
-        there.into_iter().for_each(|t| assert_eq!(t.join().expect("it crashed"), look()));
+        there.into_iter().for_each(|t| assert_eq!(t.join().expect("it crashed"), look(), "looked at the same time"));
     }
 }
 
