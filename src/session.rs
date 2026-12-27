@@ -227,9 +227,10 @@ impl Session {
         // Nothing is ever sent. What is stuck goes on without us.
         let _ = self.done.recv_timeout(left(if last_words { CLOSE } else { DROP }));
         // Said here, as the side itself may be too late: its sound is gone.
-        for (speaker, cut) in self.sides.iter().filter(|s| s.1.opened.get().is_none()) {
-            let why = cut.get().and_then(|c| c.1.clone()).unwrap_or_else(too_long);
-            self.shared.out.send(Event::Lost { speaker: *speaker, why });
+        for (speaker, cut) in &self.sides {
+            if let Some(why) = cut.lost() {
+                self.shared.out.send(Event::Lost { speaker: *speaker, why });
+            }
         }
         self.shared.out.send(Event::Stopped);
         let mut got = vec![];
@@ -257,8 +258,19 @@ impl Drop for Session {
 #[derive(Default)]
 struct Cut {
     at: OnceLock<(Instant, Option<Why>)>,
-    /// An engine has opened for it.
-    opened: OnceLock<()>,
+    ear: Mutex<Listens>,
+}
+
+/// Whether an engine has a side's sound. One that is open but hasn't taken over
+/// doesn't: it may be given up again.
+#[derive(Clone, Default)]
+enum Listens {
+    #[default]
+    NotYet,
+    /// It took over, or got through all of the sound at the end.
+    Yes,
+    /// None does any more, or the one at the end failed.
+    Broken(Why),
 }
 
 impl Cut {
@@ -269,6 +281,17 @@ impl Cut {
     /// The first one counts.
     fn set(&self, why: Option<Why>) {
         let _ = self.at.set((Instant::now(), why));
+    }
+
+    /// Why the side is lost if the session ends as it is now: its sound would
+    /// be gone without a word.
+    fn lost(&self) -> Option<Why> {
+        let gone = self.get().map(|c| c.1.clone().unwrap_or_else(too_slow));
+        match lock(&self.ear).clone() {
+            Listens::Broken(why) => Some(why),
+            Listens::Yes => gone,
+            Listens::NotYet => gone.or_else(|| Some(too_long())),
+        }
     }
 }
 

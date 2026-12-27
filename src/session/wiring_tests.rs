@@ -769,6 +769,106 @@ fn a_side_that_never_opens_after_it_stops_is_lost() {
     assert_eq!(late.try_iter().count(), 0, "nothing comes after `Stopped`");
 }
 
+/// An engine per language, for the side whose Chinese never opens; `finish` of
+/// the ones that `hang` never returns.
+struct Changing {
+    fake: Arc<Fake>,
+    opens: AtomicUsize,
+    hang: Vec<Lang>,
+    over: Arc<AtomicBool>,
+}
+
+struct Hangs(Box<dyn Hearing>, Arc<AtomicBool>);
+
+impl Hearing for Hangs {
+    fn push(&mut self, samples: &[f32]) -> Result<()> {
+        self.0.push(samples)
+    }
+
+    fn poll(&mut self) -> Vec<Heard> {
+        self.0.poll()
+    }
+
+    fn finish(self: Box<Self>) -> Vec<Heard> {
+        let t = Instant::now();
+        while !self.1.load(SeqCst) && t.elapsed() < FOREVER {
+            sleep(Duration::from_millis(5));
+        }
+        self.0.finish()
+    }
+}
+
+impl Engine for Changing {
+    fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {
+        // The second one, of either side.
+        let never = self.opens.fetch_add(1, SeqCst) == 1;
+        let t = Instant::now();
+        while never && !self.over.load(SeqCst) && t.elapsed() < FOREVER {
+            sleep(Duration::from_millis(5));
+        }
+        let h = self.fake.open(lang)?;
+        Ok(if self.hang.contains(&lang) { Box::new(Hangs(h, self.over.clone())) } else { h })
+    }
+}
+
+/// A call with one side whose Chinese never opens; English opens but isn't
+/// ready. The languages that are asked for, each once the one before was seen
+/// to; then it is stopped. What it said, with what comes after `Stopped`.
+fn changed_while_opening(langs: &[Lang], hang: Vec<Lang>) -> Vec<Event> {
+    let slow = Model { ready_after: Duration::from_secs(3600), ..Model::default() };
+    let fake = fake(Script { en: slow, ..Script::default() });
+    let over = Arc::new(AtomicBool::new(false));
+    let e = Changing { fake: fake.clone(), opens: AtomicUsize::new(0), hang, over: over.clone() };
+    let (s, d) = clocked_with(CALL, Arc::new(e), vec![]);
+    let s = s.unwrap();
+    let shared = s.shared.clone();
+    d.play(0..50, &BOTH);
+    let mut got = until(&s, |g| g.iter().any(|e| matches!(e, Event::Ready(_))));
+    let english = || fake.ears().iter().filter(|e| e.lang == Lang::EnUs).cloned().collect::<Vec<_>>();
+    let t = Instant::now();
+    for lang in langs {
+        s.set_lang(*lang);
+        // Back to Chinese, both sides let the English ones go.
+        while english().len() < 2 || (*lang == Lang::ZhTw && english().iter().any(|e| !e.dropped)) {
+            assert!(t.elapsed() < FOREVER, "{:?}", fake.ears());
+            sleep(Duration::from_millis(5));
+        }
+    }
+    let t = Instant::now();
+    got.extend(s.stop());
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert_eq!(got.last(), Some(&Event::Stopped));
+    // What was stuck goes on now, and says nothing.
+    over.store(true, SeqCst);
+    while fake.ears().iter().any(|e| !e.dropped) {
+        assert!(t.elapsed() < FOREVER, "it is kept: {:?}", fake.ears());
+        sleep(TICK);
+    }
+    let (to, late) = sync_channel(CHANNEL);
+    shared.out.pump(to);
+    got.extend(late.try_iter());
+    assert_eq!(got.iter().filter(|e| **e == Event::Stopped).count(), 1);
+    assert_eq!(got.last(), Some(&Event::Stopped), "nothing comes after it");
+    got
+}
+
+/// English had opened, but was given up before it heard anything.
+#[test]
+fn a_side_that_only_opened_for_another_language_is_lost() {
+    let got = changed_while_opening(&[Lang::EnUs, Lang::ZhTw], vec![]);
+    assert!(matches!(&lost(&got)[..], [(_, Why::Failed(why))] if why.contains("too long")), "{got:?}");
+}
+
+/// English gets all of the sound at the end: that nothing was said is no loss.
+/// If it doesn't get through it, nobody knows.
+#[test]
+fn a_side_that_changed_is_lost_only_if_nothing_got_through_its_sound() {
+    let got = changed_while_opening(&[Lang::EnUs], vec![]);
+    assert_eq!(lost(&got), [], "{got:?}");
+    let got = changed_while_opening(&[Lang::EnUs], vec![Lang::EnUs]);
+    assert_eq!(lost(&got).len(), 1, "{got:?}");
+}
+
 /// The old language broke, its last sentence still waits to be compared with
 /// what the loudspeakers said, and the new one never opens.
 #[test]

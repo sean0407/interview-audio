@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -71,6 +71,8 @@ struct Said {
     any: bool,
     words: bool,
     failed: bool,
+    /// It was given some.
+    sound: bool,
 }
 
 impl Said {
@@ -237,6 +239,7 @@ impl Hearing for Program {
             bail!("the transcriber doesn't keep up");
         }
         self.waiting.fetch_add(samples.len(), SeqCst);
+        lock(&self.said).sound = true;
         if self.sound.as_ref().is_none_or(|s| s.send(samples.to_vec()).is_err()) {
             bail!("the transcriber stopped");
         }
@@ -250,9 +253,14 @@ impl Hearing for Program {
     fn finish(mut self: Box<Self>) -> Vec<Heard> {
         // It writes the last words and ends.
         self.sound = None;
-        let _ = self.gone.recv_timeout(FINISH);
+        let late = self.gone.recv_timeout(FINISH) == Err(RecvTimeoutError::Timeout);
         let mut said = lock(&self.said);
         said.settle();
+        // Still loading, or stuck: nobody knows what was said. Without any sound
+        // it may never end by itself.
+        if late && said.sound && !said.words {
+            said.fail(Why::Failed("the transcriber took too long to finish".into()));
+        }
         std::mem::take(&mut said.heard)
     }
 }
@@ -353,6 +361,22 @@ mod tests {
         }
         let (secs, why) = told.expect("10 minutes went into a model that hears nothing");
         assert!((180..220).contains(&secs) && why.contains("keep up"), "{secs} seconds: {why}");
+    }
+
+    /// Sound of which nothing came in time isn't silence.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_model_that_is_stuck_at_the_end_is_told() {
+        if !can_run() {
+            return;
+        }
+        let mut p = Program::start("stuck").unwrap();
+        p.push(&vec![0.1; 48000]).unwrap();
+        let heard = Box::new(p).finish();
+        assert!(matches!(heard.last(), Some(Heard::Failed(Why::Failed(why))) if why.contains("too long")), "{heard:?}");
+        // Without any there is nothing to miss.
+        let heard = Box::new(Program::start("stuck").unwrap()).finish();
+        assert!(heard.iter().all(|h| !matches!(h, Heard::Failed(_))), "{heard:?}");
     }
 
     /// Its input is closed, or can't be as nobody takes the sound: it ends by
