@@ -88,6 +88,7 @@ pub(crate) struct Session {
     events: Receiver<Event>,
     /// Disconnected once the threads with the sound and the engine are done.
     done: Receiver<()>,
+    sides: Vec<(Speaker, Arc<Cut>)>,
 }
 
 impl Session {
@@ -167,12 +168,12 @@ impl Session {
         let s = shared.clone();
         spawn("events", move || s.out.pump(to_caller))?;
         // From here on, dropping it ends whatever has started.
-        let session = Session { shared: shared.clone(), events, done };
+        let mut session = Session { shared: shared.clone(), events, done, sides: vec![] };
 
         let (opened, opening) = channel();
         let side = |speaker: &Speaker| -> Result<Sink> {
             let (to, sound) = sync_channel(QUEUE);
-            let cut = Arc::new(Cut::new());
+            let cut = Arc::new(Cut::default());
             let lane = Lane::new(*speaker, lang, engine.clone(), shared.clone(), sound, cut.clone(), patient, opened.clone());
             let working = working.clone();
             spawn("listening", move || {
@@ -182,6 +183,7 @@ impl Session {
             Ok(Sink { speaker: *speaker, to: Some(to), cut, patient })
         };
         let sinks = speakers.iter().map(side).collect::<Result<Vec<_>>>()?;
+        session.sides = sinks.iter().map(|s| (s.speaker, s.cut.clone())).collect();
         drop(opened);
         spawn("sound", move || {
             let sinks = sound(shared.clone(), sinks);
@@ -224,6 +226,11 @@ impl Session {
         let left = |limit: Duration| limit.saturating_sub(since.elapsed());
         // Nothing is ever sent. What is stuck goes on without us.
         let _ = self.done.recv_timeout(left(if last_words { CLOSE } else { DROP }));
+        // Said here, as the side itself may be too late: its sound is gone.
+        for (speaker, cut) in self.sides.iter().filter(|s| s.1.opened.get().is_none()) {
+            let why = cut.get().and_then(|c| c.1.clone()).unwrap_or_else(too_long);
+            self.shared.out.send(Event::Lost { speaker: *speaker, why });
+        }
         self.shared.out.send(Event::Stopped);
         let mut got = vec![];
         if last_words {
@@ -247,7 +254,23 @@ impl Drop for Session {
 /// Since when a side gets no more sound though the session goes on, and why if
 /// its device is gone; without that it doesn't keep up. The side itself says
 /// that it is `Lost`, after what it still has to say.
-type Cut = OnceLock<(Instant, Option<Why>)>;
+#[derive(Default)]
+struct Cut {
+    at: OnceLock<(Instant, Option<Why>)>,
+    /// An engine has opened for it.
+    opened: OnceLock<()>,
+}
+
+impl Cut {
+    fn get(&self) -> Option<&(Instant, Option<Why>)> {
+        self.at.get()
+    }
+
+    /// The first one counts.
+    fn set(&self, why: Option<Why>) {
+        let _ = self.at.set((Instant::now(), why));
+    }
+}
 
 /// Where a side's sound goes.
 struct Sink {
@@ -279,7 +302,7 @@ impl Sink {
                 }
                 Err(TrySendError::Full(_)) if !self.patient => {
                     self.to = None;
-                    let _ = self.cut.set((Instant::now(), None));
+                    self.cut.set(None);
                     return;
                 }
                 Err(TrySendError::Full(_)) if shared.ending.get().is_some() => return,
@@ -290,6 +313,10 @@ impl Sink {
             }
         }
     }
+}
+
+fn too_long() -> Why {
+    Why::Failed("the transcriber took too long to load".into())
 }
 
 fn too_slow() -> Why {
@@ -375,7 +402,7 @@ impl Feed<'_> {
         self.let_all_go();
         match self.sinks.iter_mut().find(|s| s.speaker == speaker) {
             Some(sink) => {
-                let _ = sink.cut.set((Instant::now(), Some(why)));
+                sink.cut.set(Some(why));
                 sink.to = None;
             }
             None => self.shared.out.send(Event::Lost { speaker, why }),
