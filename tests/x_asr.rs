@@ -194,6 +194,39 @@ fn finish_gives_the_last_words() {
     }
 }
 
+/// The first words after 25 seconds without any, as when the other one talks.
+#[test]
+fn the_first_words_after_a_long_silence_are_there() {
+    let names: Vec<String> = (1..=8).map(|i| format!("plain{i}")).chain((1..=12).map(|i| format!("mixed{i}"))).collect();
+    let mut lost = vec![];
+    for (i, name) in names.iter().enumerate() {
+        let speech = |name: &str| {
+            let c = clip(name);
+            c.samples[(c.start * RATE as f64) as usize..(c.end * RATE as f64) as usize].to_vec()
+        };
+        let sound = [silence(1), speech(&names[(i + 7) % names.len()]), silence(25)].concat();
+        let begins = sound.len() as f64 / RATE as f64;
+        let mut h = x_asr().open(ZH).expect("open");
+        [sound, speech(name), silence(1)].concat().chunks(4800).for_each(|s| h.push(s).expect("push"));
+        // Its end is what `finish` waits for; before that it takes its time.
+        let (mut heard, t) = (vec![], Instant::now());
+        while t.elapsed() < Duration::from_secs(20) && !heard.iter().any(|h| matches!(h, Heard::Partial(_, s) if s.start > begins - 1.0 && s.end > s.start + 1.0)) {
+            heard.extend(h.poll());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        heard.extend(h.finish());
+        let got: String = heard.iter().filter_map(|h| if let Heard::Final(t, s) = h { (s.start > begins - 1.0).then_some(t.as_str()) } else { None }).collect();
+        let text = include_str!("../bench/windows/clips.tsv").lines().map(|l| l.split('\t').collect::<Vec<_>>()).find(|r| r[0] == name).unwrap()[2];
+        let first: Vec<char> = plain(text).chars().take(3).collect();
+        if !plain(&got).chars().take(4).any(|c| first.contains(&c)) {
+            lost.push((name, got));
+        }
+    }
+    // One in twenty begins with a word the model doesn't know, silence or not.
+    println!("first words lost: {lost:?}");
+    assert!(lost.len() <= 1, "{lost:?}");
+}
+
 #[test]
 fn talk_without_a_pause_is_settled_on_the_way() {
     let c = clip("plain1");

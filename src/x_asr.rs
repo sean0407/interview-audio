@@ -26,6 +26,11 @@ const FILES: [(&str, &str); 4] = [
 /// So many seconds without a word end a sentence that has no full stop. The
 /// microphone's sentences then wait another second for the echo.
 const PAUSE: f32 = 0.7;
+/// After a long silence the model misses the first words: it begins anew each
+/// time it has heard none for so many seconds,
+const SILENCE: f32 = 4.0;
+/// and hears the last ones again, in case somebody has just begun.
+const AGAIN: usize = 2 * RATE as usize;
 /// Talk without any pause or full stop is cut after so many seconds.
 const LONGEST: f32 = 30.0;
 /// The model writes a word down only once it has heard a bit more.
@@ -90,7 +95,7 @@ fn load(folder: &Path) -> Result<Arc<dyn Model>, Why> {
     // What it has written it never takes back: `Talk` relies on it.
     c.decoding_method = Some("greedy_search".into());
     c.enable_endpoint = true;
-    c.rule1_min_trailing_silence = 2.4;
+    c.rule1_min_trailing_silence = SILENCE;
     c.rule2_min_trailing_silence = PAUSE;
     c.rule3_min_utterance_length = LONGEST;
     let model = OnlineRecognizer::create(&c).ok_or_else(|| Why::Failed("the speech model doesn't load".into()))?;
@@ -107,7 +112,7 @@ struct XAsr(Arc<Loaded>);
 impl Model for XAsr {
     /// It hears by itself which language it is.
     fn stream(&self, _: Lang) -> Result<Box<dyn Stream>> {
-        Ok(Box::new(Talk { sound: self.0.model.create_stream(), with: self.0.clone(), settled: 0, until: 0.0, heard: 0 }))
+        Ok(Box::new(Talk { sound: self.0.model.create_stream(), with: self.0.clone(), settled: 0, until: 0.0, heard: 0, since: 0, recent: vec![] }))
     }
 }
 
@@ -118,13 +123,18 @@ struct Talk {
     settled: usize,
     /// Where the last sentence ended, in seconds.
     until: f64,
-    /// Samples so far.
+    /// Samples so far, and how many before the present `sound` began.
     heard: usize,
+    since: usize,
+    /// The last [`AGAIN`] samples.
+    recent: Vec<f32>,
 }
 
 impl Stream for Talk {
     fn hear(&mut self, samples: &[f32]) -> Result<Vec<Words>> {
         self.heard += samples.len();
+        self.recent.extend(samples);
+        self.recent.drain(..self.recent.len().saturating_sub(AGAIN));
         self.sound.accept_waveform(RATE, samples);
         self.write()
     }
@@ -145,19 +155,30 @@ impl Talk {
         while with.model.is_ready(&self.sound) {
             with.model.decode(&self.sound);
             if with.model.is_endpoint(&self.sound) {
-                said.extend(self.look(true)?);
-                with.model.reset(&self.sound);
+                let words = self.look(true)?;
+                if words.is_empty() && self.settled == 0 {
+                    self.begin_anew();
+                } else {
+                    with.model.reset(&self.sound);
+                }
                 self.settled = 0;
+                said.extend(words);
             }
         }
         said.extend(self.look(false)?);
         Ok(said)
     }
 
+    fn begin_anew(&mut self) {
+        self.sound = self.with.model.create_stream();
+        self.since = self.heard - self.recent.len();
+        self.sound.accept_waveform(RATE, &self.recent);
+    }
+
     /// What the model has written since the last sentence.
     fn look(&mut self, over: bool) -> Result<Vec<Words>> {
         let r = self.with.model.get_result(&self.sound).context("the speech model gave nothing")?;
-        let (start, heard) = (r.start_time.unwrap_or(0.0) as f64, self.heard as f64 / RATE as f64);
+        let (start, heard) = (self.since as f64 / RATE as f64 + r.start_time.unwrap_or(0.0) as f64, self.heard as f64 / RATE as f64);
         let times: Vec<f64> = r.timestamps.unwrap_or_default().iter().map(|t| start + *t as f64).collect();
         let (cuts, settled) = crate::sentences::cut(&r.text, &r.tokens, self.settled, over);
         self.settled = settled;

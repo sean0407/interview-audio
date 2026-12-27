@@ -1,6 +1,6 @@
 # An hour of made-up talk on both sides through the engine for Windows, at its
-# own speed: tests/hour. By hand, or when this file changes on the branch it is
-# made on. No secrets.
+# own speed and with a change of language every 10 minutes: tests/hour. By hand,
+# or when this file changes on the branch it is made on. No secrets.
 name: An hour of talk
 on:
   workflow_dispatch:
