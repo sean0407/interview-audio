@@ -39,6 +39,10 @@ enum Finish {
     Returns,
     Fails,
     Hangs,
+    /// It fails with a sentence under way.
+    Breaks,
+    /// Only then it writes down what it heard.
+    Says,
 }
 
 /// One that opened.
@@ -47,8 +51,6 @@ struct Got {
     pieces: Range<usize>,
     /// It ended well: `finish` returned and nothing was wrong.
     through: bool,
-    /// It was dropped without it, and was well until then.
-    let_go: bool,
     dies: bool,
 }
 
@@ -61,6 +63,8 @@ struct World {
     /// Each writes down what it hears, piece by piece.
     speaks: bool,
     finish: Finish,
+    /// Chinese is another matter.
+    zh: Option<Finish>,
     /// An old language gets no time.
     hurry: bool,
     /// Whatever hangs goes on.
@@ -76,7 +80,6 @@ struct MadeEar {
     told: bool,
     /// What it has written down.
     said: usize,
-    ended: bool,
 }
 
 impl Engine for Made {
@@ -93,8 +96,8 @@ impl Engine for Made {
             let mut w = lock(&self.0);
             match w.gates[lang as usize] {
                 Gate::Opens => {
-                    w.got.push(Got { lang, pieces: 0..0, through: false, let_go: false, dies: false });
-                    return Ok(Box::new(MadeEar { world: self.0.clone(), id: w.got.len() - 1, lang, told: false, said: 0, ended: false }));
+                    w.got.push(Got { lang, pieces: 0..0, through: false, dies: false });
+                    return Ok(Box::new(MadeEar { world: self.0.clone(), id: w.got.len() - 1, lang, told: false, said: 0 }));
                 }
                 Gate::Shut if !w.done => {}
                 _ => anyhow::bail!("on purpose"),
@@ -147,24 +150,23 @@ impl Hearing for MadeEar {
     }
 
     fn finish(mut self: Box<Self>) -> Vec<Heard> {
-        self.ended = true;
-        while { let w = lock(&self.world); w.finish == Finish::Hangs && !w.done } {
+        let how = |w: &World| w.zh.filter(|_| self.lang == ZhTw).unwrap_or(w.finish);
+        while { let w = lock(&self.world); how(&w) == Finish::Hangs && !w.done } {
             sleep(Duration::from_millis(1));
         }
-        let well = { let w = lock(&self.world); w.finish == Finish::Returns && !w.got[self.id].dies };
-        if !well {
-            return vec![Heard::Failed(Why::Failed("it can't finish".into()))];
-        }
-        lock(&self.world).got[self.id].through = true;
-        self.write()
-    }
-}
-
-impl Drop for MadeEar {
-    fn drop(&mut self) {
         let mut w = lock(&self.world);
+        let how = how(&w);
         let got = &mut w.got[self.id];
-        got.let_go = !self.ended && !got.dies;
+        let whole = Span { start: 0.0, end: (got.pieces.len() * PIECE) as f64 / RATE };
+        let failed = Heard::Failed(Why::Failed("it can't finish".into()));
+        match how {
+            Finish::Returns if !got.dies => got.through = true,
+            Finish::Says => return vec![Heard::Final("too late".into(), whole)],
+            Finish::Breaks => return vec![Heard::Final("under way".into(), whole), failed],
+            _ => return vec![failed],
+        }
+        drop(w);
+        self.write()
     }
 }
 
@@ -251,7 +253,7 @@ impl Side {
             some = 0;
             let gates = lock(&self.world).gates;
             let due = |c: &Option<Coming>| c.as_ref().is_some_and(|c| matches!(c.stage, Stage::Opening(_)) && gates[c.lang as usize] != Gate::Shut);
-            if !due(&self.lane.first) && !due(&self.lane.next) {
+            if !due(&self.lane.first) && !due(&self.lane.next) && self.lane.old.is_none() {
                 return Ok(());
             }
             assert!(t.elapsed() < FOREVER);
@@ -271,6 +273,30 @@ impl Side {
             Step::Long => self.give(600),
         }
         self.settle()
+    }
+
+    /// It gets all of the sound bit by bit, and has time to write it down.
+    fn catches_up(&mut self) {
+        self.lane.turn().unwrap();
+        while self.lane.now.as_ref().unwrap().fed < self.lane.recent.total {
+            self.lane.turn().unwrap();
+        }
+        self.lane.writes = None;
+    }
+
+    /// Another language takes over, without any more sound.
+    fn change(&mut self, lang: Lang) {
+        let mut w = lock(&self.world);
+        (w.gates[lang as usize], w.ready[lang as usize]) = (Gate::Opens, true);
+        drop(w);
+        let mut want = lock(&self.lane.shared.want);
+        *want = (want.0 + 1, lang);
+        drop(want);
+        let t = Instant::now();
+        while self.lane.lang != lang {
+            assert!(t.elapsed() < FOREVER);
+            self.lane.turn().unwrap();
+        }
     }
 
     /// No more sound comes; until the side is through.
@@ -296,30 +322,24 @@ impl Side {
         events.try_iter().collect()
     }
 
-    /// The pieces that nobody got through: neither an engine that ended well, nor
-    /// one that another took over from, as far as its words stay, nor are they
-    /// written down.
+    /// The pieces that nobody got through: the caller hasn't got the words of an
+    /// engine that writes down all it hears, or none ended well that has nothing
+    /// to say.
     fn missing(&self, got: &[Event]) -> usize {
         let mut missing = vec![true; self.pieces];
-        let mut hears = |r: Range<usize>| missing[r.start.min(self.pieces)..r.end.min(self.pieces)].fill(false);
+        let hears = |r: Range<usize>| missing[r.start.min(self.pieces)..r.end.min(self.pieces)].fill(false);
         let w = lock(&self.world);
-        w.got.iter().filter(|g| g.through).for_each(|g| hears(g.pieces.clone()));
-        // Who was heard, one after the other, as the caller was told.
-        let (mut lang, mut words, mut after) = (ZhTw, vec![], 0);
+        let mut words: Vec<_> = w.got.iter().filter(|g| g.through && !w.speaks).map(|g| g.pieces.clone()).collect();
+        let mut lang = ZhTw;
         for e in got {
             match e {
                 Event::Final { text, .. } => {
-                    let (a, b) = text.split_once('-').unwrap();
-                    words.push(a.parse::<usize>().unwrap()..b.parse::<usize>().unwrap());
+                    let Some((a, b)) = text.split_once('-') else { continue };
+                    words.push(a.parse().unwrap()..b.parse().unwrap());
                 }
-                Event::Lang { lang: new, from, .. } if *new != lang => {
+                Event::Lang { lang: new, from, .. } if *new != lang && w.speaks => {
+                    // The words from there on are void.
                     let from = (from * RATE / PIECE as f64).round() as usize;
-                    // The one before; another of its language may have been given up.
-                    let old = w.got.iter().enumerate().skip(after).filter(|(_, g)| g.lang == lang && g.let_go && !g.pieces.is_empty()).map(|g| g.0).next();
-                    if let Some(i) = old {
-                        hears(w.got[i].pieces.start..w.got[i].pieces.end.min(from));
-                        after = i + 1;
-                    }
                     words.retain(|r| r.start < from);
                     lang = *new;
                 }
@@ -430,7 +450,7 @@ fn every_stretch_of_sound_is_accounted_for_in_every_order() {
     let mut ends = vec![End { gone: true, ..end }, End { stuck: true, ..end }, End { stuck: true, speaks: true, ..end }];
     for speaks in [false, true] {
         ends.extend([Gate::Shut, Gate::Opens, Gate::Fails].map(|gates| End { gates, speaks, ..end }));
-        ends.extend([Finish::Fails, Finish::Hangs].map(|finish| End { finish, speaks, ..end }));
+        ends.extend([Finish::Fails, Finish::Hangs, Finish::Breaks].map(|finish| End { finish, speaks, ..end }));
         ends.extend([Finish::Returns, Finish::Fails].map(|finish| End { speaks, hurry: Some(finish), ..end }));
     }
     let orders = [orders(2), some_orders(400)].concat();
@@ -480,33 +500,157 @@ fn the_language_that_is_wanted_at_the_end_comes_first() {
     assert!(side.missing(&got) == 0 && !got.iter().any(|e| matches!(e, Event::Lang { .. } | Event::Lost { .. })), "{got:?}");
 }
 
-/// Nobody spoke for longer than what is kept, and another language took over
-/// from one that was well: nothing is lost.
-#[test]
-fn a_change_loses_nothing_where_nobody_spoke() {
-    let mut side = Side::new(Speaker::Theirs, World::default());
+/// Chinese wrote nothing down of more than what is kept, and English took over.
+fn silent_change(how: Finish) -> Side {
+    let mut side = Side::new(Speaker::Theirs, World { zh: Some(how), ..World::default() });
     for step in [Step::Gate(ZhTw, Gate::Opens), Step::Ready(ZhTw), Step::Long] {
         side.step(step).unwrap();
     }
-    // It gets that bit by bit, and has time to write it down.
-    while side.lane.now.as_ref().unwrap().fed < side.lane.recent.total {
-        side.lane.turn().unwrap();
-    }
-    side.lane.writes = None;
+    side.catches_up();
     // No sound comes while it opens: that would be faster than anybody talks.
-    lock(&side.world).gates[EnUs as usize] = Gate::Opens;
-    lock(&side.world).ready[EnUs as usize] = true;
-    *lock(&side.lane.shared.want) = (1, EnUs);
-    let t = Instant::now();
-    while side.lane.lang != EnUs {
-        assert!(t.elapsed() < FOREVER);
-        side.lane.turn().unwrap();
-    }
+    side.change(EnUs);
     assert!(side.lane.base > 0.0, "English begins at {}", side.lane.base);
-    side.lane.shared.ending.set((Instant::now() + FOREVER, true)).unwrap();
-    side.end().unwrap();
-    let got = side.close();
-    assert!(side.missing(&got) == 0 && !got.iter().any(|e| matches!(e, Event::Lost { .. })), "{got:?}");
+    side
+}
+
+/// What an old language says only at its end, when its words are known up to 10
+/// seconds and count up to 20: whether the caller misses any of it.
+#[test]
+fn late_words_are_missing_if_they_say_more_than_is_known() {
+    for (text, start, end, missing) in [
+        ("小明", 12.0, 13.0, true),
+        // It goes on where the caller got only the beginning.
+        ("我叫小明", 9.0, 11.0, true),
+        // The same once more, if not quite as long.
+        ("我叫", 9.0, 10.0, false),
+        ("我叫", 9.0, 10.3, false),
+        // Short, right after it, and new.
+        ("好", 10.1, 10.4, true),
+        // What the model makes of silence.
+        ("。", 12.0, 13.0, false),
+        (" ", 12.0, 13.0, false),
+        ("7", 12.0, 13.0, true),
+        // The new language has that.
+        ("小明", 20.0, 21.0, false),
+    ] {
+        let mut side = Side::new(Speaker::Theirs, World::default());
+        let (tx, last) = channel();
+        let base = 5.0;
+        tx.send(vec![Heard::Final(text.into(), Span { start: start - base, end: end - base })]).unwrap();
+        lock(&side.sink.cut.sound).owed = 1;
+        side.lane.old = Some(Old { last, since: Instant::now(), base, known: 10.0, to: 20.0 });
+        side.lane.see_to_old();
+        assert!(side.lane.old.is_none());
+        assert_eq!(side.sink.cut.lost().is_some(), missing, "{text} {start}-{end}");
+    }
+}
+
+/// Chinese wrote down all until English took over: it owes nothing any more, even
+/// if it can't finish. Wherever that is, down to the sample.
+#[test]
+fn an_old_language_that_wrote_all_down_owes_nothing() {
+    for pieces in 1..60 {
+        let mut side = Side::new(Speaker::Theirs, World { speaks: true, hurry: true, zh: Some(Finish::Fails), ..World::default() });
+        side.step(Step::Gate(ZhTw, Gate::Opens)).unwrap();
+        side.step(Step::Ready(ZhTw)).unwrap();
+        side.give(pieces);
+        while side.lane.floor < side.pieces as f64 * PIECE as f64 / RATE - 1e-6 {
+            side.lane.turn().unwrap();
+        }
+        side.lane.writes = None;
+        side.change(EnUs);
+        side.lane.shared.ending.set((Instant::now() + FOREVER, true)).unwrap();
+        side.end().unwrap();
+        let got = side.close();
+        assert!(!got.iter().any(|e| matches!(e, Event::Lost { .. })), "{pieces}: {got:?}");
+    }
+}
+
+/// It is still at it when the sound ends: that is waited for. But not if it takes
+/// too long, or yet another language took over meanwhile.
+#[test]
+fn an_old_language_has_some_time_to_end() {
+    for (late, again) in [(false, false), (true, false), (false, true)] {
+        let mut side = silent_change(Finish::Hangs);
+        if late {
+            side.lane.old.as_mut().unwrap().since -= LAST_WORDS;
+            side.lane.turn().unwrap();
+            assert!(side.lane.old.is_none());
+        }
+        if again {
+            side.give(50);
+            side.catches_up();
+            side.change(ZhTw);
+        }
+        let world = side.world.clone();
+        let ends = std::thread::spawn(move || {
+            sleep(Duration::from_millis(100));
+            lock(&world).zh = None;
+        });
+        side.lane.shared.ending.set((Instant::now() + FOREVER, true)).unwrap();
+        let last = side.end();
+        side.lane.over(last);
+        ends.join().unwrap();
+        let got = side.close();
+        assert_eq!(got.iter().any(|e| matches!(e, Event::Lost { .. })), late || again, "{late} {again}: {got:?}");
+    }
+}
+
+/// Nobody spoke for longer than what is kept, as far as Chinese wrote down, and
+/// English took over from it. How Chinese ends then tells whether that is so.
+#[test]
+fn an_old_language_has_to_end_well_when_another_takes_over() {
+    for how in [Finish::Returns, Finish::Fails, Finish::Hangs, Finish::Breaks, Finish::Says] {
+        let mut side = silent_change(how);
+        let since = if how == Finish::Hangs { Instant::now() - LAST_WORDS } else { Instant::now() + FOREVER };
+        side.lane.shared.ending.set((since, true)).unwrap();
+        let last = side.end();
+        side.lane.over(last);
+        let got = side.close();
+        let losts = got.iter().filter(|e| matches!(e, Event::Lost { .. })).count();
+        assert_eq!(losts, (how != Finish::Returns) as usize, "{how:?}: {got:?}");
+    }
+}
+
+/// The sound comes at one rate, less than what is kept, whatever happens
+/// meanwhile: Chinese opens and gets ready, English is asked for, opens, gets
+/// ready and takes over. Nothing is lost, unless English can't finish.
+#[test]
+fn sound_goes_on_while_engines_open_and_change() {
+    for speaks in [false, true] {
+        for finish in [Finish::Returns, Finish::Fails] {
+            let mut side = Side::new(Speaker::Theirs, World { speaks, ..World::default() });
+            for i in 0..450 {
+                match i {
+                    50 => lock(&side.world).gates[ZhTw as usize] = Gate::Opens,
+                    100 => lock(&side.world).ready[ZhTw as usize] = true,
+                    200 => *lock(&side.lane.shared.want) = (1, EnUs),
+                    250 => lock(&side.world).gates[EnUs as usize] = Gate::Opens,
+                    300 => lock(&side.world).ready[EnUs as usize] = true,
+                    // It had time to write down what it got at once.
+                    320 => side.lane.writes = None,
+                    _ => {}
+                }
+                side.give(1);
+                side.lane.turn().unwrap();
+                // Threads take their time, but no sound's time.
+                let opens = |c: &Option<Coming>, w: &World| c.as_ref().is_some_and(|c| matches!(c.stage, Stage::Opening(_)) && w.gates[c.lang as usize] != Gate::Shut);
+                while { let w = lock(&side.world); opens(&side.lane.first, &w) || opens(&side.lane.next, &w) } {
+                    side.lane.turn().unwrap();
+                }
+            }
+            assert_eq!(side.lane.lang, EnUs);
+            side.settle().unwrap();
+            lock(&side.world).finish = finish;
+            side.give(60);
+            side.lane.shared.ending.set((Instant::now() + FOREVER, true)).unwrap();
+            let last = side.end();
+            side.lane.over(last);
+            let got = side.close();
+            let lost = got.iter().any(|e| matches!(e, Event::Lost { .. }));
+            assert_eq!((lost, side.missing(&got) == 0), (finish != Finish::Returns, finish == Finish::Returns), "speaks: {speaks}: {got:?}");
+        }
+    }
 }
 
 /// Only what is settled is written down: a partial may still change. And what
@@ -524,6 +668,22 @@ fn only_settled_words_account_for_sound() {
         }
         let lost = side.close().iter().any(|e| matches!(e, Event::Lost { .. }));
         assert_eq!(lost, !settled || waits);
+    }
+}
+
+/// It broke with a sentence under way: that is handed on, but nobody knows
+/// whether it was all.
+#[test]
+fn a_sentence_that_a_failure_cut_accounts_for_nothing() {
+    for speaker in [Speaker::Theirs, Speaker::Mine] {
+        let mut side = Side::new(speaker, World::default());
+        side.step(Step::Gate(ZhTw, Gate::Opens)).unwrap();
+        side.step(Step::Ready(ZhTw)).unwrap();
+        let span = Span { start: 0.0, end: side.lane.secs() };
+        side.lane.hear(vec![Heard::Final("under way".into(), span), Heard::Failed(Why::Failed("it died".into()))]);
+        side.lane.release(true);
+        let got = side.close();
+        assert!(got.iter().any(|e| matches!(e, Event::Final { .. })) && got.iter().any(|e| matches!(e, Event::Lost { .. })), "{got:?}");
     }
 }
 

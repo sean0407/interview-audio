@@ -179,7 +179,7 @@ mod tests {
     use crate::Span;
 
     fn words(text: &str, start: f64, end: f64) -> Words {
-        Words { settled: true, text: text.into(), span: Span { start, end } }
+        Words { settled: true, sure: true, text: text.into(), span: Span { start, end } }
     }
 
     #[test]

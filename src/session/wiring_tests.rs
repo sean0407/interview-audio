@@ -753,7 +753,7 @@ fn a_side_that_never_opens_after_it_stops_is_lost() {
     let got = s.stop();
     let (words, lost) = (finals(&got), lost(&got));
     assert_eq!(words.len(), 1, "{got:?}");
-    assert!(matches!(&lost[..], [(speaker, Why::Failed(why))] if *speaker != words[0].0 && why.contains("too long")), "{got:?}");
+    assert!(matches!(&lost[..], [(speaker, Why::Failed(why))] if *speaker != words[0].0 && why.contains("never written down")), "{got:?}");
     assert_eq!(got.last(), Some(&Event::Stopped));
     // Only now does it open.
     returned.store(true, SeqCst);
@@ -870,7 +870,7 @@ fn stop_brings_what_nobody_handed_on() {
     let cut = Arc::new(Cut::default());
     lock(&cut.sound).got = FRAME;
     let got = Session { shared, events, done: channel().1, sides: vec![(Speaker::Mine, cut)] }.stop();
-    assert_eq!(got, [said("第一句"), said("第二句"), Event::Lost { speaker: Speaker::Mine, why: too_long() }, Event::Stopped]);
+    assert_eq!(got, [said("第一句"), said("第二句"), Event::Lost { speaker: Speaker::Mine, why: Why::Failed("some of the sound was never written down".into()) }, Event::Stopped]);
     drop(to_caller);
 }
 
@@ -894,7 +894,7 @@ fn an_event_is_with_the_caller_or_still_there() {
 #[test]
 fn a_side_that_only_opened_for_another_language_is_lost() {
     let got = changed_while_opening(&[Lang::EnUs, Lang::ZhTw], vec![]);
-    assert!(matches!(&lost(&got)[..], [(_, Why::Failed(why))] if why.contains("too long")), "{got:?}");
+    assert!(matches!(&lost(&got)[..], [(_, Why::Failed(why))] if why.contains("never written down")), "{got:?}");
 }
 
 /// English gets all of the sound at the end: that nothing was said is no loss.
