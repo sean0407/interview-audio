@@ -799,8 +799,9 @@ impl Hearing for Hangs {
 
 impl Engine for Changing {
     fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {
-        // The second one, of either side.
-        let never = self.opens.fetch_add(1, SeqCst) == 1;
+        // The second one for Chinese, of either side: the other side may be
+        // at English by then.
+        let never = lang == Lang::ZhTw && self.opens.fetch_add(1, SeqCst) == 1;
         let t = Instant::now();
         while never && !self.over.load(SeqCst) && t.elapsed() < FOREVER {
             sleep(Duration::from_millis(5));
