@@ -322,8 +322,17 @@ impl Lane {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => more = false,
         }
-        self.feed();
+        // At the end `finish` gets the rest: if that is refused, what was
+        // understood before still comes.
+        if more && !self.ends() {
+            self.feed();
+        }
         more
+    }
+
+    /// No more sound comes than what is on its way.
+    fn ends(&self) -> bool {
+        self.shared.ending.get().is_some() || self.cut.get().is_some()
     }
 
     fn feed(&mut self) {
@@ -504,7 +513,10 @@ impl Lane {
                 Err(TryRecvError::Disconnected) => return Err(crashed()),
                 Ok(Err(e)) => return Err(failed(e)),
                 Ok(Ok(h)) => {
-                    if let Some(opened) = self.opened.take() {
+                    // With its device gone it is no use to `start`.
+                    if self.cut.get().is_none()
+                        && let Some(opened) = self.opened.take()
+                    {
                         let _ = opened.send(Ok(()));
                     }
                     Stage::Loading(Ear::new(h))
@@ -525,7 +537,10 @@ impl Lane {
                     }
                 }
                 if ready {
-                    let trial = self.hear_again(&mut ear)?;
+                    let trial = self.hear_again(&mut ear);
+                    if !self.ends() {
+                        ear.feed(&self.recent, !self.patient)?;
+                    }
                     Stage::CatchingUp(ear, trial)
                 } else {
                     Stage::Loading(ear)
@@ -567,8 +582,8 @@ impl Lane {
         Ok(Some(c))
     }
 
-    /// `ear`, which is ready, gets the last seconds, or all that has waited.
-    fn hear_again(&self, ear: &mut Ear) -> Result<Trial, Why> {
+    /// `ear`, which is ready, is to get the last seconds, or all that has waited.
+    fn hear_again(&self, ear: &mut Ear) -> Trial {
         let kept = self.recent.first() as f64 / RATE;
         let again = if self.now.is_some() { kept.max(self.secs() - AGAIN) } else { kept };
         // It hears the end of a sentence that stays too: what it says of that
@@ -576,8 +591,7 @@ impl Lane {
         let from = self.not_inside(again);
         ear.fed = ((again.max(from - TAIL) * RATE).round() as usize).clamp(self.recent.first(), self.recent.total);
         let base = ear.fed as f64 / RATE;
-        ear.feed(&self.recent, !self.patient)?;
-        Ok(Trial { base, from, since: Instant::now(), words: vec![] })
+        Trial { base, from, since: Instant::now(), words: vec![] }
     }
 
     /// Whether what it had to catch up on is written down.
@@ -698,6 +712,7 @@ impl Lane {
             if open || !opening || self.too_late(since) {
                 return;
             }
+            self.release(false);
             sleep(TICK / 4);
         }
     }
@@ -717,11 +732,18 @@ impl Lane {
     fn finish_coming(&mut self, c: Coming) -> bool {
         let (ear, mut trial) = match c.stage {
             Stage::CatchingUp(ear, trial) => (ear, trial),
-            Stage::Loading(mut ear) => match self.hear_again(&mut ear) {
-                Ok(trial) => (ear, trial),
-                Err(_) => return false,
-            },
-            Stage::Opening(_) | Stage::Broken(_) => return false,
+            Stage::Loading(mut ear) => {
+                let trial = self.hear_again(&mut ear);
+                (ear, trial)
+            }
+            Stage::Broken(why) => {
+                // Else the sound would be gone without a word.
+                if c.lang == self.lang {
+                    self.breaks(why);
+                }
+                return false;
+            }
+            Stage::Opening(_) => return false,
         };
         let mut broken = None;
         for heard in self.last_words(ear) {

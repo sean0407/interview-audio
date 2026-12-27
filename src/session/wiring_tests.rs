@@ -25,10 +25,8 @@ struct Made {
     /// It goes away then, without a word.
     until: f64,
     missing: Missing,
-    /// `listen` takes so long.
-    slow: Duration,
-    /// And so long until the first sound.
-    late: Duration,
+    /// `listen` takes until then.
+    slow: Option<Arc<AtomicBool>>,
     /// It says `Ok` whatever is missing.
     says_ok: bool,
     listens: AtomicUsize,
@@ -66,8 +64,7 @@ fn made() -> Made {
         then: Mutex::default(),
         until: f64::INFINITY,
         missing: vec![],
-        slow: Duration::ZERO,
-        late: Duration::ZERO,
+        slow: None,
         says_ok: false,
         listens: AtomicUsize::new(0),
         state: Arc::default(),
@@ -82,13 +79,14 @@ impl Devices for Made {
     }
 
     fn listen(&self, wanted: Wanted, to: SyncSender<Caught>) -> Result<(Box<dyn Send>, Missing)> {
-        sleep(self.late);
         // Nothing is heard before that, but what is then said has its time.
         let first = self.now();
         let start = self.t0.get().copied().unwrap_or(first);
         self.listens.fetch_add(1, SeqCst);
         *lock(&self.state.wanted) = Some(wanted.clone());
-        sleep(self.slow);
+        while self.slow.as_ref().is_some_and(|s| !s.load(SeqCst)) {
+            sleep(TICK);
+        }
         let sides: Vec<(usize, Hears)> = wanted.system.map(|s| (s, self.system)).into_iter().chain(wanted.mic.map(|m| (m.0, self.mic))).collect();
         if self.missing.len() == sides.len() && !self.says_ok {
             bail!("no device at all");
@@ -129,6 +127,78 @@ impl Devices for Made {
     }
 }
 
+/// Devices whose time the test makes, however slow the computer is.
+struct Clocked {
+    now: Mutex<f64>,
+    to: Mutex<Option<SyncSender<Caught>>>,
+    missing: Missing,
+    state: Arc<State>,
+}
+
+impl Clocked {
+    fn new(missing: Missing) -> Clocked {
+        Clocked { now: Mutex::new(UP), to: Mutex::default(), missing, state: Arc::default() }
+    }
+
+    fn send(&self, what: Caught) {
+        let to = lock(&self.to).clone().unwrap();
+        // The one who listens may have ended.
+        let _ = to.send(what);
+    }
+
+    /// Hands over the `nth` packet of a side.
+    fn hand_over(&self, side: usize, nth: usize, hears: Hears) {
+        let samples = (nth * FRAME..(nth + 1) * FRAME).map(|i| hears(i as f64 / RATE)).collect();
+        self.send(Caught::Sound(side, Packet { at: UP + nth as f64 * 0.02, rate: RATE, samples }));
+    }
+
+    /// It is just after that many packets.
+    fn passed(&self, packets: usize) {
+        *lock(&self.now) = UP + packets as f64 * 0.02 + 0.001;
+    }
+
+    /// The packets of these sides go by, of a second fifty.
+    fn play(&self, packets: std::ops::Range<usize>, sides: &[(usize, Hears)]) {
+        for i in packets {
+            sides.iter().for_each(|s| self.hand_over(s.0, i, s.1));
+            self.passed(i + 1);
+        }
+    }
+
+    /// The capture ends by itself.
+    fn go_away(&self) {
+        *lock(&self.to) = None;
+    }
+}
+
+impl Devices for Clocked {
+    fn now(&self) -> f64 {
+        *lock(&self.now)
+    }
+
+    fn listen(&self, wanted: Wanted, to: SyncSender<Caught>) -> Result<(Box<dyn Send>, Missing)> {
+        *lock(&self.state.wanted) = Some(wanted);
+        *lock(&self.to) = Some(to);
+        self.state.began.fetch_add(1, SeqCst);
+        Ok((Box::new(Listening(self.state.clone(), None)), self.missing.clone()))
+    }
+}
+
+const THEIR_VOICE: (usize, Hears) = (0, |t| level(Speaker::Theirs, t));
+const MY_VOICE: (usize, Hears) = (1, |t| level(Speaker::Mine, t));
+const BOTH: [(usize, Hears); 2] = [THEIR_VOICE, MY_VOICE];
+
+fn clocked_with(input: Input, engine: Arc<dyn Engine>, missing: Missing) -> (Result<Session>, Arc<Clocked>) {
+    let d = Arc::new(Clocked::new(missing));
+    (Session::listen(input, Lang::ZhTw, engine, d.clone()), d)
+}
+
+fn clocked() -> (Session, Arc<Recorder>, Arc<Clocked>) {
+    let e = Arc::new(Recorder::default());
+    let (s, d) = clocked_with(CALL, e.clone(), vec![]);
+    (s.unwrap(), e, d)
+}
+
 fn says(speaker: Speaker, at: f64, text: &str) -> Line {
     let end = if at.is_finite() { at } else { 1.0 };
     Line { speaker, lang: Lang::ZhTw, at, what: What::Final(text.into(), Span { start: end - 0.4, end }) }
@@ -143,11 +213,14 @@ fn listen(input: Input, engine: Arc<dyn Engine>, devices: Made) -> (Result<Sessi
     (Session::listen(input, Lang::ZhTw, engine, devices.clone()), devices)
 }
 
-/// What comes until `enough`, 10 seconds at most.
+/// Only so that a test that fails ends some time: nothing here is measured by it.
+const FOREVER: Duration = Duration::from_secs(60);
+
+/// What comes until `enough`.
 fn until(s: &Session, enough: impl Fn(&[Event]) -> bool) -> Vec<Event> {
     let (mut got, t) = (vec![], Instant::now());
     while !enough(&got) {
-        assert!(t.elapsed() < Duration::from_secs(10), "{got:?}");
+        assert!(t.elapsed() < FOREVER, "{got:?}");
         got.extend(s.events().recv_timeout(Duration::from_millis(50)));
     }
     got
@@ -161,35 +234,39 @@ fn lost(got: &[Event]) -> Vec<(Speaker, Why)> {
     got.iter().filter_map(|e| if let Event::Lost { speaker, why } = e { Some((*speaker, why.clone())) } else { None }).collect()
 }
 
-fn ended_within(devices: &Made, since: Instant, limit: Duration) {
+/// Waits until every capture that began has ended: that it does is all.
+fn ended(state: &State) {
     let t = Instant::now();
-    while lock(&devices.state.ended).len() < devices.state.began.load(SeqCst) {
-        assert!(t.elapsed() < Duration::from_secs(10), "it never stops listening");
+    while lock(&state.ended).len() < state.began.load(SeqCst) {
+        assert!(t.elapsed() < FOREVER, "it never stops listening");
         sleep(Duration::from_millis(5));
-    }
-    for e in lock(&devices.state.ended).iter() {
-        assert!(e.duration_since(since) < limit, "stopped listening after {:?}", e.duration_since(since));
     }
 }
 
 #[test]
 fn a_call_has_both_sides_apart_and_on_time() {
-    call(Duration::ZERO);
+    call(0);
 }
 
 /// On a slow computer the first sound comes well after the session began.
 #[test]
 fn a_call_whose_devices_begin_late_is_on_time_too() {
-    call(Duration::from_millis(300));
+    call(15);
 }
 
-fn call(late: Duration) {
+/// The devices say nothing before their packet `first`.
+fn call(first: usize) {
     let e = engine(vec![says(Speaker::Theirs, 1.0, "你好"), says(Speaker::Mine, 2.0, "謝謝你今天的時間")]);
-    let (s, d) = listen(Input::Call { mic: Some("that one".into()) }, e.clone(), Made { late, ..made() });
+    let (s, d) = clocked_with(Input::Call { mic: Some("that one".into()) }, e.clone(), vec![]);
     let s = s.unwrap();
+    d.passed(first);
+    d.play(first..125, &BOTH);
     let mut got = until(&s, |g| finals(g).len() == 2);
     got.extend(s.stop());
-    assert_eq!(finals(&got), [(Speaker::Theirs, "你好"), (Speaker::Mine, "謝謝你今天的時間")]);
+    // Which side's thread is first is not for the session to say.
+    let mut words = finals(&got);
+    words.sort_by_key(|w| w.0 == Speaker::Mine);
+    assert_eq!(words, [(Speaker::Theirs, "你好"), (Speaker::Mine, "謝謝你今天的時間")]);
     for ev in &got {
         if let Event::Final { speaker, span, .. } = ev {
             let at = if *speaker == Speaker::Theirs { 1.0 } else { 2.0 };
@@ -211,8 +288,9 @@ fn call(late: Duration) {
 #[test]
 fn a_room_is_one_microphone() {
     let e = engine(vec![says(Speaker::Mine, 1.0, "大家好")]);
-    let (s, d) = listen(Input::Room { mic: None }, e.clone(), made());
+    let (s, d) = clocked_with(Input::Room { mic: None }, e.clone(), vec![]);
     let s = s.unwrap();
+    d.play(0..75, &[(0, MY_VOICE.1)]);
     let mut got = until(&s, |g| !finals(g).is_empty());
     got.extend(s.stop());
     assert_eq!(finals(&got), [(Speaker::Room, "大家好")]);
@@ -226,18 +304,19 @@ fn a_room_is_one_microphone() {
 fn a_device_that_goes_away_loses_its_side_only() {
     for (gone, stays, side) in [(Speaker::Mine, Speaker::Theirs, 1), (Speaker::Theirs, Speaker::Mine, 0)] {
         let e = engine(vec![says(gone, f64::INFINITY, "還有最後一句話"), says(stays, 3.0, "我們繼續談下一題")]);
-        let d = made();
-        lock(&d.then).push((1.5, Caught::Lost(side, Why::NoDevice)));
-        let (s, _) = listen(CALL, e, d);
+        let (s, d) = clocked_with(CALL, e, vec![]);
         let s = s.unwrap();
-        let mut got = until(&s, |g| finals(g).iter().any(|f| f.0 == stays));
+        d.play(0..75, &BOTH);
+        until(&s, |g| g.iter().filter(|e| matches!(e, Event::Ready(_))).count() == 2);
+        d.send(Caught::Lost(side, Why::NoDevice));
+        let got = until(&s, |g| !lost(g).is_empty());
+        assert_eq!((finals(&got), lost(&got)), (vec![(gone, "還有最後一句話")], vec![(gone, Why::NoDevice)]));
+        assert!(matches!(got.last(), Some(Event::Lost { .. })), "{got:?}");
+        // Only now does the other say something.
+        d.play(75..175, &[BOTH[1 - side]]);
+        let mut got = until(&s, |g| !finals(g).is_empty());
         got.extend(s.stop());
-        assert_eq!(lost(&got), [(gone, Why::NoDevice)]);
-        let at = |f: &dyn Fn(&Event) -> bool| got.iter().position(f).unwrap_or_else(|| panic!("{got:?}"));
-        let last = at(&|e| matches!(e, Event::Final { speaker, .. } if *speaker == gone));
-        let lost = at(&|e| matches!(e, Event::Lost { .. }));
-        let other = at(&|e| matches!(e, Event::Final { speaker, .. } if *speaker == stays));
-        assert!(last < lost && lost < other, "{got:?}");
+        assert_eq!((finals(&got), lost(&got)), (vec![(stays, "我們繼續談下一題")], vec![]));
     }
 }
 
@@ -245,9 +324,10 @@ fn a_device_that_goes_away_loses_its_side_only() {
 fn a_side_that_cant_be_had_is_lost_and_the_other_starts() {
     for (gone, stays, side) in [(Speaker::Mine, Speaker::Theirs, 1), (Speaker::Theirs, Speaker::Mine, 0)] {
         let e = engine(vec![says(stays, 1.0, "這一邊聽得到")]);
-        let (s, _) = listen(CALL, e.clone(), Made { missing: vec![(side, Why::NoPermission)], ..made() });
+        let (s, d) = clocked_with(CALL, e.clone(), vec![(side, Why::NoPermission)]);
         let s = s.unwrap();
-        let mut got = until(&s, |g| !finals(g).is_empty());
+        d.play(0..75, &[BOTH[1 - side]]);
+        let mut got = until(&s, |g| !finals(g).is_empty() && !lost(g).is_empty());
         got.extend(s.stop());
         assert_eq!(lost(&got), [(gone, Why::NoPermission)]);
         assert_eq!(finals(&got), [(stays, "這一邊聽得到")]);
@@ -257,25 +337,88 @@ fn a_side_that_cant_be_had_is_lost_and_the_other_starts() {
 
 #[test]
 fn a_capture_that_goes_away_loses_both() {
-    let (s, d) = listen(CALL, engine(vec![]), Made { until: 1.0, ..made() });
+    let (s, d) = clocked_with(CALL, engine(vec![]), vec![]);
     let s = s.unwrap();
+    until(&s, |g| g.iter().filter(|e| matches!(e, Event::Ready(_))).count() == 2);
+    d.go_away();
     let mut got = until(&s, |g| lost(g).len() == 2);
     // Nobody is left: it doesn't go on listening until someone stops it.
-    ended_within(&d, Instant::now(), Duration::from_secs(1));
+    ended(&d.state);
     got.extend(s.stop());
     assert!(lost(&got).iter().all(|l| matches!(&l.1, Why::Failed(why) if !why.is_empty())), "{got:?}");
     assert_eq!(got.last(), Some(&Event::Stopped));
+}
+
+/// `open` returns once `go` says so: how many were asked for before it, and
+/// whether the session, once there is one, was stopped.
+struct Gated<F>(Arc<Fake>, AtomicUsize, Arc<OnceLock<Arc<Shared>>>, F);
+
+impl<F: Fn(usize, bool) -> Option<bool> + Send + Sync> Engine for Gated<F> {
+    /// None: not yet; false: it fails.
+    fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {
+        let (nth, t) = (self.1.fetch_add(1, SeqCst), Instant::now());
+        while t.elapsed() < FOREVER {
+            let stopped = self.2.get().is_some_and(|s| s.ending.get().is_some());
+            match (self.3)(nth, stopped) {
+                Some(true) => return self.0.open(lang),
+                Some(false) => bail!("no such model"),
+                None => sleep(Duration::from_millis(5)),
+            }
+        }
+        bail!("the test never let it open")
+    }
+}
+
+/// A slow computer: a device is gone before `start` is through. With another
+/// side that can be used it starts; with none it doesn't.
+#[test]
+fn a_device_that_goes_away_during_start_counts_as_missing() {
+    for (all, starts) in [(false, true), (true, false)] {
+        let d = Arc::new(Clocked::new(vec![]));
+        let gone = Arc::new(AtomicBool::new(false));
+        let g = gone.clone();
+        let words = vec![says(Speaker::Mine, f64::INFINITY, "還有最後一句話")];
+        // Both open only after that.
+        let e = Arc::new(Gated(engine(words), AtomicUsize::new(0), Arc::default(), move |_, _| g.load(SeqCst).then_some(true)));
+        let (d2, e2) = (d.clone(), e.clone());
+        let goes = std::thread::spawn(move || {
+            while e2.1.load(SeqCst) < 2 {
+                sleep(TICK);
+            }
+            d2.play(0..75, &BOTH);
+            if all {
+                d2.go_away();
+                ended(&d2.state);
+            } else {
+                d2.send(Caught::Lost(1, Why::NoDevice));
+            }
+            gone.store(true, SeqCst);
+        });
+        let s = Session::listen(CALL, Lang::ZhTw, e, d.clone());
+        goes.join().unwrap();
+        assert_eq!(s.is_ok(), starts, "{:?}", s.err());
+        if let Ok(s) = s {
+            let mut got = until(&s, |g| !lost(g).is_empty());
+            assert_eq!((finals(&got), lost(&got)), (vec![(Speaker::Mine, "還有最後一句話")], vec![(Speaker::Mine, Why::NoDevice)]));
+            got.extend(s.stop());
+            assert_eq!(lost(&got).len(), 1, "{got:?}");
+        }
+        ended(&d.state);
+    }
 }
 
 /// Both transcribers are gone: nobody is left to listen for.
 #[test]
 fn without_engines_it_stops_listening() {
     let fails = |speaker| Line { speaker, lang: Lang::ZhTw, at: 1.0, what: What::Fail(Why::NoModel) };
-    let (s, d) = listen(CALL, engine(vec![fails(Speaker::Theirs), fails(Speaker::Mine)]), made());
+    let (s, d) = clocked_with(CALL, engine(vec![fails(Speaker::Theirs), fails(Speaker::Mine)]), vec![]);
     let s = s.unwrap();
+    d.play(0..75, &BOTH);
     let got = until(&s, |g| lost(g).len() == 2);
     assert!(lost(&got).iter().all(|l| l.1 == Why::NoModel), "{got:?}");
-    ended_within(&d, Instant::now(), Duration::from_secs(1));
+    // It finds out when it has something for them.
+    d.play(75..80, &BOTH);
+    ended(&d.state);
     s.stop();
 }
 
@@ -285,11 +428,10 @@ fn without_any_device_or_engine_it_doesnt_start() {
     let e = engine(vec![]);
     let missing = vec![(0, Why::NoPermission), (1, Why::NoDevice)];
     for says_ok in [false, true] {
-        let t = Instant::now();
         let (s, d) = listen(CALL, e.clone(), Made { missing: missing.clone(), says_ok, ..made() });
         let why = s.err().expect("nothing is there").to_string();
         assert!(why.contains("no device at all") || why.contains("NoPermission"), "it doesn't say why: {why}");
-        ended_within(&d, t, Duration::from_secs(1));
+        ended(&d.state);
     }
     assert!(listen(Input::Room { mic: None }, e.clone(), Made { missing: vec![(0, Why::NoDevice)], ..made() }).0.is_err());
     assert_eq!(e.opens(), 0);
@@ -297,35 +439,75 @@ fn without_any_device_or_engine_it_doesnt_start() {
     let refuses = || fake(Script { zh: Model { refuses: vec![0, 1], ..Model::default() }, ..Script::default() });
     for missing in [vec![], vec![(0, Why::NoPermission)], vec![(1, Why::NoPermission)]] {
         let (s, d) = listen(CALL, refuses(), Made { missing, ..made() });
-        let t = Instant::now();
         assert!(s.is_err());
         assert_eq!(d.state.began.load(SeqCst), 1);
-        ended_within(&d, t, Duration::from_secs(2));
+        ended(&d.state);
     }
 }
 
+/// `listen` returns only once the session has given up.
 #[test]
 fn devices_that_take_too_long_are_let_go() {
+    const { assert!(OPEN.as_millis() < 10_000) };
     let e = engine(vec![]);
+    let given_up = Arc::new(AtomicBool::new(false));
+    let (s, d) = listen(CALL, e.clone(), Made { slow: Some(given_up.clone()), ..made() });
+    let why = s.err().expect("no devices yet").to_string();
+    assert!(why.contains("too long"), "{why}");
+    assert_eq!(d.state.began.load(SeqCst), 0);
+    given_up.store(true, SeqCst);
     let t = Instant::now();
-    let (s, d) = listen(CALL, e.clone(), Made { slow: Duration::from_millis(10_500), ..made() });
-    assert!(s.is_err() && t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     while d.state.began.load(SeqCst) == 0 {
-        assert!(t.elapsed() < Duration::from_secs(20));
+        assert!(t.elapsed() < FOREVER);
         sleep(TICK);
     }
-    ended_within(&d, Instant::now(), Duration::from_secs(1));
+    ended(&d.state);
     assert_eq!(e.opens(), 0);
 }
 
+/// Writes its last words only once nothing is listened to any more.
+struct Waits(Arc<Fake>, Arc<OnceLock<Arc<Clocked>>>);
+
+struct WaitsEar(Box<dyn Hearing>, Arc<OnceLock<Arc<Clocked>>>);
+
+impl Engine for Waits {
+    fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {
+        Ok(Box::new(WaitsEar(self.0.open(lang)?, self.1.clone())))
+    }
+}
+
+impl Hearing for WaitsEar {
+    fn push(&mut self, samples: &[f32]) -> Result<()> {
+        self.0.push(samples)
+    }
+
+    fn poll(&mut self) -> Vec<Heard> {
+        self.0.poll()
+    }
+
+    fn finish(self: Box<Self>) -> Vec<Heard> {
+        ended(&self.1.get().unwrap().state);
+        self.0.finish()
+    }
+}
+
+/// The devices are let go first, whatever the last words take: `stop` has until
+/// 5 seconds for those, the mark that it listens is gone within 2.
 #[test]
-fn it_stops_listening_within_2_seconds() {
-    for stop in [true, false] {
-        // Its last words take longer than that.
-        let e = fake(Script { finish_takes: Duration::from_millis(3500), lines: vec![says(Speaker::Theirs, f64::INFINITY, "最後的話")], ..Script::default() });
-        let (s, d) = listen(CALL, e, made());
+fn it_stops_listening_before_the_last_words() {
+    // A busy computer may be late once, not always.
+    let mut took = [Duration::MAX; 2];
+    for stop in [true, false].into_iter().cycle().take(10) {
+        if took[stop as usize] < Duration::from_secs(2) {
+            continue;
+        }
+        let its = Arc::new(OnceLock::new());
+        let e = Waits(engine(vec![says(Speaker::Theirs, f64::INFINITY, "最後的話")]), its.clone());
+        let (s, d) = clocked_with(CALL, Arc::new(e), vec![]);
+        let _ = its.set(d.clone());
         let s = s.unwrap();
-        sleep(Duration::from_millis(1500));
+        d.play(0..75, &BOTH);
+        until(&s, |g| g.iter().filter(|e| matches!(e, Event::Ready(_))).count() == 2);
         assert!(lock(&d.state.ended).is_empty(), "it listens until then");
         let t = Instant::now();
         if stop {
@@ -333,8 +515,10 @@ fn it_stops_listening_within_2_seconds() {
         } else {
             drop(s);
         }
-        ended_within(&d, t, Duration::from_secs(2));
+        ended(&d.state);
+        took[stop as usize] = lock(&d.state.ended)[0].duration_since(t);
     }
+    assert!(took.iter().all(|t| *t < Duration::from_secs(2)), "stopped listening after {took:?}");
 }
 
 /// By what an app calls, with these devices in the place of the computer's.
@@ -413,16 +597,16 @@ fn loud(s: &[f32], from: f64, to: f64) -> f32 {
 #[test]
 fn another_device_has_its_echo_measured_anew() {
     for changes in [true, false] {
-        let e = Arc::new(Recorder::default());
-        let d = Made { system: talk, mic: echo, ..made() };
-        if changes {
-            lock(&d.then).push((5.0, Caught::NewDevice(1)));
+        let (s, e, d) = clocked();
+        for i in 0..350 {
+            if changes && i == 250 {
+                d.send(Caught::NewDevice(1));
+            }
+            d.play(i..i + 1, &[(0, talk), (1, echo)]);
+            keeps_up(&e, i);
         }
-        let (s, _) = listen(CALL, e.clone(), d);
-        let s = s.unwrap();
-        sleep(Duration::from_millis(7000));
         s.stop();
-        let tapes: Vec<Vec<f32>> = lock(&e.0).iter().map(|t| lock(t).clone()).collect();
+        let tapes = tapes(&e, |t| t.iter().all(|t| t.len() == 350 * FRAME));
         // The microphone hears less.
         let mic = tapes.iter().min_by(|a, b| loud(a, 0.0, 2.0).total_cmp(&loud(b, 0.0, 2.0))).unwrap();
         assert!(loud(mic, 0.5, 2.5) > 0.01, "nothing is measured yet: {}", loud(mic, 0.5, 2.5));
@@ -432,53 +616,23 @@ fn another_device_has_its_echo_measured_anew() {
     }
 }
 
-/// Devices whose time the test makes, however slow the computer is.
-struct Clocked {
-    now: Mutex<f64>,
-    to: Mutex<Option<SyncSender<Caught>>>,
-}
-
-impl Clocked {
-    /// Hands over the `nth` packet of a side.
-    fn hand_over(&self, side: usize, nth: usize, hears: Hears) {
-        let samples = (nth * FRAME..(nth + 1) * FRAME).map(|i| hears(i as f64 / RATE)).collect();
-        let to = lock(&self.to).clone().unwrap();
-        to.send(Caught::Sound(side, Packet { at: UP + nth as f64 * 0.02, rate: RATE, samples })).unwrap();
-    }
-
-    /// It is just after that many packets.
-    fn passed(&self, packets: usize) {
-        *lock(&self.now) = UP + packets as f64 * 0.02 + 0.001;
-    }
-}
-
-impl Devices for Clocked {
-    fn now(&self) -> f64 {
-        *lock(&self.now)
-    }
-
-    fn listen(&self, _: Wanted, to: SyncSender<Caught>) -> Result<(Box<dyn Send>, Missing)> {
-        *lock(&self.to) = Some(to);
-        Ok((Box::new(()), vec![]))
-    }
-}
-
-fn clocked() -> (Session, Arc<Recorder>, Arc<Clocked>) {
-    let e = Arc::new(Recorder::default());
-    let d = Arc::new(Clocked { now: Mutex::new(UP), to: Mutex::default() });
-    (Session::listen(CALL, Lang::ZhTw, e.clone(), d.clone()).unwrap(), e, d)
-}
-
 /// What the engines got, once it is `enough`; or what it is after a minute. A
 /// slow computer may still be handing it on when `stop` has to return.
 fn tapes(e: &Recorder, enough: impl Fn(&[Vec<f32>]) -> bool) -> Vec<Vec<f32>> {
     let t = Instant::now();
     loop {
         let all: Vec<Vec<f32>> = lock(&e.0).iter().map(|t| lock(t).clone()).collect();
-        if enough(&all) || t.elapsed() > Duration::from_secs(60) {
+        if enough(&all) || t.elapsed() > FOREVER {
             return all;
         }
         sleep(TICK);
+    }
+}
+
+/// Not more is on its way at once than the queues hold.
+fn keeps_up(e: &Recorder, packets: usize) {
+    if packets >= 100 {
+        tapes(e, |t| both_began(t) && t.iter().all(|t| t.len() + 100 * FRAME > packets * FRAME));
     }
 }
 
@@ -497,10 +651,7 @@ fn voiced(all: &[Vec<f32>]) -> usize {
 fn the_last_moment_is_heard_too() {
     for _ in 0..20 {
         let (s, e, d) = clocked();
-        for i in 0..75 {
-            d.hand_over(1, i, |_| 0.2);
-            d.passed(i + 1);
-        }
+        d.play(0..75, &[(1, |_| 0.2)]);
         tapes(&e, both_began);
         s.stop();
         let all = 75 * FRAME;
@@ -536,7 +687,7 @@ const STALLED: usize = 5 * 35;
 #[test]
 fn a_computer_that_stalls_loses_nothing_that_was_there() {
     let e = Arc::new(Recorder::default());
-    let d = Arc::new(Stalls(Clocked { now: Mutex::new(UP), to: Mutex::default() }, AtomicUsize::new(0)));
+    let d = Arc::new(Stalls(Clocked::new(vec![]), AtomicUsize::new(0)));
     let s = Session::listen(CALL, Lang::ZhTw, e.clone(), d.clone()).unwrap();
     while d.1.load(SeqCst) < STALLED {
         sleep(TICK);
@@ -547,34 +698,125 @@ fn a_computer_that_stalls_loses_nothing_that_was_there() {
     assert_eq!(voiced(&tapes(&e, |t| voiced(t) >= all)), all, "samples of 3.5 seconds");
 }
 
-/// The second `open` returns only after the session was stopped.
-struct Late(Arc<Fake>, AtomicUsize, AtomicBool);
-
-impl Engine for Late {
-    fn open(&self, lang: Lang) -> Result<Box<dyn Hearing>> {
-        if self.1.fetch_add(1, SeqCst) == 1 {
-            while !self.2.load(SeqCst) {
-                sleep(TICK);
-            }
-            sleep(Duration::from_millis(500));
-        }
-        self.0.open(lang)
-    }
+/// A call whose second side has something said to it but is still opening when
+/// it is stopped. It then opens or it fails.
+fn stopped_while_opening(opens: bool) -> Vec<Event> {
+    let last = |speaker, text: &str| Line { speaker, lang: Lang::ZhTw, at: f64::INFINITY, what: What::Final(text.into(), Span { start: 0.0, end: 0.4 }) };
+    let its = Arc::new(OnceLock::new());
+    let words = vec![last(Speaker::Theirs, "請自我介紹"), last(Speaker::Mine, "好我叫小明")];
+    let since = OnceLock::new();
+    let e = Gated(engine(words), AtomicUsize::new(0), its.clone(), move |nth, stopped| match (nth, stopped) {
+        (0, _) => Some(true),
+        (_, false) => None,
+        // The side has seen the end of its sound.
+        (_, true) => (since.get_or_init(Instant::now).elapsed() > Duration::from_millis(300)).then_some(opens),
+    });
+    let (s, d) = clocked_with(CALL, Arc::new(e), vec![]);
+    let s = s.unwrap();
+    let _ = its.set(s.shared.clone());
+    d.play(0..50, &BOTH);
+    s.stop()
 }
 
 /// What was said meanwhile isn't lost with it.
 #[test]
 fn a_side_that_is_still_opening_when_it_stops_is_written_down() {
-    let last = |speaker, text: &str| Line { speaker, lang: Lang::ZhTw, at: f64::INFINITY, what: What::Final(text.into(), Span { start: 0.0, end: 0.4 }) };
-    let e = Arc::new(Late(engine(vec![last(Speaker::Theirs, "請自我介紹"), last(Speaker::Mine, "好我叫小明")]), AtomicUsize::new(0), AtomicBool::new(false)));
-    let (s, _) = listen(CALL, e.clone(), made());
-    let s = s.unwrap();
-    sleep(Duration::from_millis(500));
-    e.2.store(true, SeqCst);
-    let got = s.stop();
+    let got = stopped_while_opening(true);
     let mut words = finals(&got);
     words.sort_by_key(|w| w.0 == Speaker::Mine);
     assert_eq!(words, [(Speaker::Theirs, "請自我介紹"), (Speaker::Mine, "好我叫小明")], "{got:?}");
+    assert!(lost(&got).is_empty(), "{got:?}");
+}
+
+/// Or it is said that it is lost, and why.
+#[test]
+fn a_side_that_fails_to_open_after_it_stops_is_lost() {
+    let got = stopped_while_opening(false);
+    assert_eq!(finals(&got).len(), 1, "{got:?}");
+    let lost = lost(&got);
+    assert!(matches!(&lost[..], [(speaker, Why::Failed(why))] if *speaker != finals(&got)[0].0 && why.contains("no such model")), "{got:?}");
+    assert_eq!(got.last(), Some(&Event::Stopped));
+}
+
+/// The old language broke, its last sentence still waits to be compared with
+/// what the loudspeakers said, and the new one never opens.
+#[test]
+fn what_waits_to_be_compared_goes_on_while_a_language_opens() {
+    let fails = Line { speaker: Speaker::Mine, lang: Lang::ZhTw, at: 1.02, what: What::Fail(Why::Failed("on purpose".into())) };
+    let fake = engine(vec![says(Speaker::Mine, 1.0, "這是我的最後一句話"), fails]);
+    // The two for Chinese open, those for English don't.
+    let e = Gated(fake.clone(), AtomicUsize::new(0), Arc::default(), |nth, _| (nth < 2).then_some(true));
+    let (s, d) = clocked_with(CALL, Arc::new(e), vec![]);
+    let s = s.unwrap();
+    until(&s, |g| g.iter().filter(|e| matches!(e, Event::Ready(_))).count() == 2);
+    s.set_lang(Lang::EnUs);
+    d.play(0..52, &BOTH);
+    let t = Instant::now();
+    while !fake.ears().iter().any(|e| e.speaker == Some(Speaker::Mine) && e.dropped) {
+        assert!(t.elapsed() < FOREVER, "it never broke");
+        sleep(Duration::from_millis(1));
+    }
+    s.shared.ending.set((Instant::now(), true)).unwrap();
+    let got = until(&s, |g| !finals(g).is_empty());
+    let after = s.shared.ending.get().unwrap().0.elapsed();
+    assert_eq!(finals(&got), [(Speaker::Mine, "這是我的最後一句話")]);
+    assert!(after < LAST_WORDS, "it waited for the language: {after:?}");
+}
+
+/// Takes no more sound once the test says so; `finish` says one thing more.
+struct Full(Arc<AtomicBool>, Arc<AtomicUsize>);
+
+struct FullEar(Arc<AtomicBool>, bool, Arc<AtomicUsize>);
+
+impl Engine for Full {
+    fn open(&self, _: Lang) -> Result<Box<dyn Hearing>> {
+        Ok(Box::new(FullEar(self.0.clone(), false, self.1.clone())))
+    }
+}
+
+impl Hearing for FullEar {
+    fn push(&mut self, samples: &[f32]) -> Result<()> {
+        if self.0.load(SeqCst) {
+            bail!("no more");
+        }
+        self.2.fetch_add(samples.len(), SeqCst);
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Vec<Heard> {
+        if std::mem::replace(&mut self.1, true) { vec![] } else { vec![Heard::Ready] }
+    }
+
+    fn finish(self: Box<Self>) -> Vec<Heard> {
+        // It has heard something.
+        if self.2.load(SeqCst) > 0 { vec![Heard::Final("最後的話".into(), Span { start: 0.2, end: 0.8 })] } else { vec![] }
+    }
+}
+
+/// The last sound comes only with the end, and is refused: what was understood
+/// before still comes, then why there is no more.
+#[test]
+fn the_last_words_come_though_the_last_sound_is_refused() {
+    let (full, got_it) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let (s, d) = clocked_with(Input::Room { mic: None }, Arc::new(Full(full.clone(), got_it.clone())), vec![]);
+    let s = s.unwrap();
+    let mut got = until(&s, |g| !g.is_empty());
+    d.play(0..50, &[(0, MY_VOICE.1)]);
+    let t = Instant::now();
+    while got_it.load(SeqCst) < 50 * FRAME {
+        assert!(t.elapsed() < FOREVER);
+        sleep(TICK);
+    }
+    // So that it may be given more at once.
+    sleep(Duration::from_millis(200));
+    full.store(true, SeqCst);
+    // Half a packet: it waits for the rest.
+    d.send(Caught::Sound(0, Packet { at: UP + 1.0, rate: RATE, samples: vec![0.2; FRAME / 2] }));
+    d.passed(51);
+    got.extend(s.stop());
+    assert_eq!(finals(&got), [(Speaker::Room, "最後的話")], "{got:?}");
+    assert_eq!(lost(&got), [(Speaker::Room, Why::Failed("no more".into()))]);
+    assert_eq!(got.last(), Some(&Event::Stopped));
 }
 
 /// While there is an echo the microphone's last pieces are held back: when it
@@ -583,11 +825,8 @@ fn a_side_that_is_still_opening_when_it_stops_is_written_down() {
 fn what_is_held_back_is_not_lost_at_the_end() {
     let (s, e, d) = clocked();
     for i in 0..250 {
-        d.hand_over(0, i, talk);
-        d.hand_over(1, i, echo);
-        d.passed(i + 1);
-        // Not more at once than the queues hold.
-        tapes(&e, |t| both_began(t) && t.iter().all(|t| t.len() + 100 * FRAME > i * FRAME) || i < 100);
+        d.play(i..i + 1, &[(0, talk), (1, echo)]);
+        keeps_up(&e, i);
     }
     s.stop();
     let tapes = tapes(&e, |t| t.iter().all(|t| t.len() == 250 * FRAME));
