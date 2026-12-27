@@ -1,0 +1,4 @@
+# The tests mostly wait for sound to play: more of them at once than there are
+# processors.
+[env]
+RUST_TEST_THREADS = "32"

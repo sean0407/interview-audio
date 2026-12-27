@@ -1,0 +1,10 @@
+[package]
+name = "interview-audio"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Capture, tell the sources apart, and turn speech into text on this computer"
+publish = false
+
+[dependencies]
+anyhow = "1"
