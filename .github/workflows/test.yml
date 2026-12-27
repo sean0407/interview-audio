@@ -19,7 +19,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
-      - run: cargo test --locked
+      # What this Mac has no speech model or voice for is skipped, with a warning
+      # and in the summary.
+      - run: cargo test --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
+        shell: bash # With it a failing test fails the step.
+      - if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Skipped on this Mac"
+            grep '^SKIPPED ' "$RUNNER_TEMP/test.log" | sed 's/^SKIPPED /- /' || echo "Nothing."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - run: cargo test --release --locked --lib two_hours -- --ignored
   windows:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: windows-latest
@@ -29,7 +40,8 @@ jobs:
       - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
       - run: cargo check --locked --all-targets
       - run: cargo test --locked
-  # The one to look at: everything above passed, nothing was skipped.
+  # The one to look at: everything above passed. What the Mac skipped is in its
+  # summary.
   all:
     if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository)
     needs: [macos, windows]

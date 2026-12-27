@@ -1,6 +1,6 @@
 //! The scheduling behind `Session`. Each side has a thread of its own, a
-//! [`Lane`], that alone uses its `Hearing`; another thread plays the sound to
-//! them, and one hands the events on (see `outbox`). `open` may take long, so
+//! [`Lane`], that alone uses its `Hearing`; another thread hands them the sound,
+//! from the devices (see `capture`) or as samples, and one hands the events on (see `outbox`). `open` may take long, so
 //! it gets a thread each time.
 
 mod echo;
@@ -9,7 +9,10 @@ mod lane;
 mod outbox;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wiring_tests;
 
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::sleep;
@@ -17,15 +20,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 
+use crate::capture::{self, Caught, Devices, FRAME, Out, RATE, Timeline, Wanted};
 use crate::{Engine, Event, Input, Lang, Result, Span, Speaker, Why};
 use echo::Theirs;
 use gate::Gate;
 use lane::Lane;
 use outbox::{CHANNEL, Outbox};
 
-const RATE: f64 = 48000.0;
-/// 20 ms.
-const FRAME: usize = 960;
 /// How often a side looks at its engine when no sound comes.
 const TICK: Duration = Duration::from_millis(20);
 /// Pieces of sound on their way to a side, about 10 seconds; a test needn't
@@ -35,6 +36,10 @@ const QUEUE: usize = if cfg!(test) { 200 } else { 512 };
 const OPEN: Duration = Duration::from_millis(9500);
 /// A side that doesn't keep up has this long to hand over what it understood.
 const STUCK: Duration = Duration::from_secs(2);
+/// And one whose device is gone: `finish` has 4 seconds.
+const LAST: Duration = Duration::from_secs(5);
+/// Packets on their way from the devices, at least 5 seconds of both.
+const PACKETS: usize = 1000;
 /// `stop` returns within 5 seconds: `finish` has 4. A bit before, no words wait
 /// for anything any more. Dropping it takes at most 2.
 const LAST_WORDS: Duration = Duration::from_millis(4500);
@@ -84,10 +89,69 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn start(input: Input, lang: Lang, engine: Arc<dyn Engine>) -> Result<Session> {
-        let t0 = Instant::now();
-        let Input::Samples { theirs, mine, realtime } = input else {
-            bail!("listening to this computer's sound or microphone is not available yet");
+        match input {
+            Input::Samples { theirs, mine, realtime } => {
+                let t0 = Instant::now();
+                Session::with(&[Speaker::Theirs, Speaker::Mine], !realtime, t0, lang, engine, move |shared, mut sinks| {
+                    play(&shared, &mut sinks, &theirs, &mine, realtime.then_some(t0));
+                    sinks
+                })
+            }
+            _ => Session::listen(input, lang, engine, devices()?),
+        }
+    }
+
+    /// `Call` and `Room`, with `devices` for the computer's own.
+    fn listen(input: Input, lang: Lang, engine: Arc<dyn Engine>, devices: Arc<dyn Devices>) -> Result<Session> {
+        let (began, t0) = (Instant::now(), devices.now());
+        let (speakers, wanted) = match input {
+            Input::Call { mic } => (vec![Speaker::Theirs, Speaker::Mine], Wanted { system: Some(0), mic: Some((1, mic)) }),
+            Input::Room { mic } => (vec![Speaker::Room], Wanted { system: None, mic: Some((0, mic)) }),
+            Input::Samples { .. } => bail!("samples come from no device"),
         };
+        // By itself, as it may take long; if it comes too late, it is dropped.
+        let (to, caught) = sync_channel(PACKETS);
+        let (tell, told) = channel();
+        let (d, again) = (devices.clone(), to.clone());
+        spawn("opening devices", move || drop(tell.send(d.listen(wanted, to))))?;
+        let (capture, missing) = match told.recv_timeout(OPEN) {
+            Ok(listening) => listening?,
+            Err(RecvTimeoutError::Timeout) => bail!("the devices take too long to open"),
+            Err(RecvTimeoutError::Disconnected) => bail!("opening the devices failed"),
+        };
+        let there: Vec<Speaker> = speakers.iter().enumerate().filter(|(i, _)| missing.iter().all(|m| m.0 != *i)).map(|s| *s.1).collect();
+        if there.is_empty() {
+            bail!("nothing can be listened to: {missing:?}");
+        }
+        for m in missing {
+            // Nothing else is on its way of this side.
+            let _ = again.try_send(Caught::Lost(m.0, m.1));
+        }
+        drop(again);
+        let theirs = there.contains(&Speaker::Theirs);
+        Session::with(&there, false, began, lang, engine, move |shared, sinks| {
+            let mut feed = Feed::new(&shared, sinks);
+            if !theirs {
+                lock(&shared.theirs).over = true;
+            }
+            let all_lost = AtomicBool::new(false);
+            let ending = || shared.ending.get().is_some() || all_lost.load(SeqCst);
+            capture::run(Timeline::new(t0, speakers.len()), speakers.len(), &caught, || devices.now(), ending, |out| match out {
+                Out::Frame(frame) => all_lost.store(!feed.give(speakers.iter().copied().zip(frame).collect()), SeqCst),
+                Out::NewDevice(_) => feed.forget_echo(),
+                Out::Lost(side, why) => feed.lose(speakers[side], why),
+            });
+            let mut sinks = feed.sinks;
+            // The last words are written while the devices end.
+            sinks.iter_mut().for_each(|s| s.to = None);
+            drop(capture);
+            sinks
+        })
+    }
+
+    /// `sound` runs on a thread of its own until the sound or the session is
+    /// over, and gives the sinks back.
+    fn with(speakers: &[Speaker], patient: bool, began: Instant, lang: Lang, engine: Arc<dyn Engine>, sound: impl FnOnce(Arc<Shared>, Vec<Sink>) -> Vec<Sink> + Send + 'static) -> Result<Session> {
         let shared = Arc::new(Shared {
             out: Outbox::default(),
             want: Mutex::new((0, lang)),
@@ -102,32 +166,37 @@ impl Session {
         let session = Session { shared: shared.clone(), events, done };
 
         let (opened, opening) = channel();
-        let side = |speaker| -> Result<Sink> {
+        let side = |speaker: &Speaker| -> Result<Sink> {
             let (to, sound) = sync_channel(QUEUE);
-            let behind = Arc::new(OnceLock::new());
-            let lane = Lane::new(speaker, lang, engine.clone(), shared.clone(), sound, behind.clone(), !realtime, opened.clone());
+            let cut = Arc::new(Cut::new());
+            let lane = Lane::new(*speaker, lang, engine.clone(), shared.clone(), sound, cut.clone(), patient, opened.clone());
             let working = working.clone();
             spawn("listening", move || {
                 lane.live();
                 drop(working);
             })?;
-            Ok(Sink { speaker, to: Some(to), behind, patient: !realtime })
+            Ok(Sink { speaker: *speaker, to: Some(to), cut, patient })
         };
-        let sinks = (side(Speaker::Theirs)?, side(Speaker::Mine)?);
+        let sinks = speakers.iter().map(side).collect::<Result<Vec<_>>>()?;
         drop(opened);
         spawn("sound", move || {
-            play(&shared, sinks, &theirs, &mine, realtime.then_some(t0));
-            drop(working);
+            let sinks = sound(shared.clone(), sinks);
+            // A side ends when its sound does.
+            while shared.ending.get().is_none() {
+                sinks.iter().for_each(|s| s.check(&shared));
+                sleep(TICK);
+            }
+            drop((sinks, working));
         })?;
 
         let mut failed = vec![];
         loop {
-            match opening.recv_timeout(OPEN.saturating_sub(t0.elapsed())) {
+            match opening.recv_timeout(OPEN.saturating_sub(began.elapsed())) {
                 Ok(Err(why)) => failed.push(why),
                 // One is enough. The other may still turn out `Lost`.
                 Ok(Ok(())) => return Ok(session),
                 Err(RecvTimeoutError::Timeout) => bail!("the transcriber takes too long to open"),
-                Err(RecvTimeoutError::Disconnected) => bail!("neither side can be transcribed: {}", failed.join("; ")),
+                Err(RecvTimeoutError::Disconnected) => bail!("nothing can be transcribed: {}", failed.join("; ")),
             }
         }
     }
@@ -171,13 +240,16 @@ impl Drop for Session {
     }
 }
 
+/// Since when a side gets no more sound though the session goes on, and why if
+/// its device is gone; without that it doesn't keep up. The side itself says
+/// that it is `Lost`, after what it still has to say.
+type Cut = OnceLock<(Instant, Option<Why>)>;
+
 /// Where a side's sound goes.
 struct Sink {
     speaker: Speaker,
     to: Option<SyncSender<Vec<f32>>>,
-    /// Since when it doesn't keep up and gets no more. The side itself says that
-    /// it is `Lost`, after what it still has to say.
-    behind: Arc<OnceLock<Instant>>,
+    cut: Arc<Cut>,
     /// Sound that can wait.
     patient: bool,
 }
@@ -185,8 +257,10 @@ struct Sink {
 impl Sink {
     /// It is `Lost` even if it is stuck for good.
     fn check(&self, shared: &Shared) {
-        if self.behind.get().is_some_and(|t| t.elapsed() >= STUCK) {
-            shared.out.send(Event::Lost { speaker: self.speaker, why: too_slow() });
+        if let Some((since, gone)) = self.cut.get()
+            && since.elapsed() >= if gone.is_some() { LAST } else { STUCK }
+        {
+            shared.out.send(Event::Lost { speaker: self.speaker, why: gone.clone().unwrap_or_else(too_slow) });
         }
     }
 
@@ -201,7 +275,7 @@ impl Sink {
                 }
                 Err(TrySendError::Full(_)) if !self.patient => {
                     self.to = None;
-                    let _ = self.behind.set(Instant::now());
+                    let _ = self.cut.set((Instant::now(), None));
                     return;
                 }
                 Err(TrySendError::Full(_)) if shared.ending.get().is_some() => return,
@@ -218,35 +292,84 @@ fn too_slow() -> Why {
     Why::Failed("the transcriber doesn't keep up".into())
 }
 
+/// Hands both sides on, without the loudspeakers' part of the microphone.
+struct Feed<'a> {
+    shared: &'a Shared,
+    sinks: Vec<Sink>,
+    gate: Gate,
+    /// Samples so far.
+    fed: usize,
+}
+
+impl Feed<'_> {
+    fn new(shared: &Shared, sinks: Vec<Sink>) -> Feed<'_> {
+        Feed { shared, sinks, gate: Gate::new(), fed: 0 }
+    }
+
+    /// The same piece of time of every side. Whether anyone still listens.
+    fn give(&mut self, mut frame: Vec<(Speaker, Vec<f32>)>) -> bool {
+        self.fed += frame.first().map_or(0, |f| f.1.len());
+        if let [(Speaker::Theirs, theirs), (Speaker::Mine, mine)] = &mut frame[..]
+            && let Some(leaks) = self.gate.pass(theirs, mine)
+        {
+            lock(&self.shared.theirs).leaks(leaks.then_some(self.fed as f64 / RATE));
+        }
+        for (speaker, samples) in frame {
+            if let Some(sink) = self.sinks.iter_mut().find(|s| s.speaker == speaker) {
+                sink.give(samples, self.shared);
+            }
+        }
+        self.sinks.iter().for_each(|s| s.check(self.shared));
+        self.sinks.iter().any(|s| s.to.is_some())
+    }
+
+    /// Another device hears the loudspeakers in another way, or not at all.
+    fn forget_echo(&mut self) {
+        self.gate = Gate::new();
+        lock(&self.shared.theirs).leaks(None);
+    }
+
+    /// Its device is gone. The side itself says so, after its last words.
+    fn lose(&mut self, speaker: Speaker, why: Why) {
+        match self.sinks.iter_mut().find(|s| s.speaker == speaker) {
+            Some(sink) => {
+                let _ = sink.cut.set((Instant::now(), Some(why)));
+                sink.to = None;
+            }
+            None => self.shared.out.send(Event::Lost { speaker, why }),
+        }
+    }
+}
+
 /// Plays both sides from `t0` on, each piece when it would have been heard; as
 /// fast as they take it without one. The shorter one goes on in silence.
-fn play(shared: &Shared, mut sinks: (Sink, Sink), theirs: &[f32], mine: &[f32], t0: Option<Instant>) {
+fn play(shared: &Shared, sinks: &mut Vec<Sink>, theirs: &[f32], mine: &[f32], t0: Option<Instant>) {
     let len = theirs.len().max(mine.len());
-    let mut gate = Gate::new();
+    let mut feed = Feed::new(shared, std::mem::take(sinks));
     for at in (0..len).step_by(FRAME) {
         let to = (at + FRAME).min(len);
         if let Some(t0) = t0 {
             sleep((t0 + Duration::from_secs_f64(to as f64 / RATE)).saturating_duration_since(Instant::now()));
         }
         if shared.ending.get().is_some() {
-            return;
+            break;
         }
         let piece = |s: &[f32]| {
             let mut p = s[at.min(s.len())..to.min(s.len())].to_vec();
             p.resize(to - at, 0.0);
             p
         };
-        let (theirs, mut mine) = (piece(theirs), piece(mine));
-        if let Some(leaks) = gate.pass(&theirs, &mut mine) {
-            lock(&shared.theirs).leaks(leaks.then_some(to as f64 / RATE));
-        }
-        sinks.0.give(theirs, shared);
-        sinks.1.give(mine, shared);
-        [&sinks.0, &sinks.1].iter().for_each(|s| s.check(shared));
+        feed.give(vec![(Speaker::Theirs, piece(theirs)), (Speaker::Mine, piece(mine))]);
     }
-    // A side ends when its sound does.
-    while shared.ending.get().is_none() {
-        [&sinks.0, &sinks.1].iter().for_each(|s| s.check(shared));
-        sleep(TICK);
+    *sinks = feed.sinks;
+}
+
+/// The computer's own.
+fn devices() -> Result<Arc<dyn Devices>> {
+    // A test never listens to the person at the computer.
+    #[cfg(target_os = "macos")]
+    if !cfg!(test) {
+        return Ok(Arc::new(crate::mac::Mac));
     }
+    bail!("listening to this computer's sound or microphone is not available here")
 }

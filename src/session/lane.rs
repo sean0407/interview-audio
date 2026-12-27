@@ -4,11 +4,11 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use super::{LAST_WORDS, QUEUE, RATE, Shared, TICK, Words, lock, spawn, too_slow};
+use super::{Cut, LAST_WORDS, QUEUE, RATE, Shared, TICK, Words, lock, spawn, too_slow};
 use crate::{Engine, Event, Heard, Hearing, Lang, Result, Span, Speaker, Why};
 
 /// Seconds that are heard again in a new language, and that a `Hearing` takes
@@ -177,8 +177,8 @@ pub(super) struct Lane {
     engine: Arc<dyn Engine>,
     shared: Arc<Shared>,
     sound: Receiver<Vec<f32>>,
-    /// Set once it gets no more sound because it doesn't keep up.
-    behind: Arc<OnceLock<Instant>>,
+    /// Set once it gets no more sound although the session goes on.
+    cut: Arc<Cut>,
     /// The sound can wait until the engine is ready.
     patient: bool,
     /// Tells `start` how the first `open` went.
@@ -221,13 +221,13 @@ pub(super) struct Lane {
 }
 
 impl Lane {
-    pub fn new(speaker: Speaker, lang: Lang, engine: Arc<dyn Engine>, shared: Arc<Shared>, sound: Receiver<Vec<f32>>, behind: Arc<OnceLock<Instant>>, patient: bool, opened: Sender<Result<(), String>>) -> Lane {
+    pub fn new(speaker: Speaker, lang: Lang, engine: Arc<dyn Engine>, shared: Arc<Shared>, sound: Receiver<Vec<f32>>, cut: Arc<Cut>, patient: bool, opened: Sender<Result<(), String>>) -> Lane {
         Lane {
             speaker,
             engine,
             shared,
             sound,
-            behind,
+            cut,
             patient,
             opened: Some(opened),
             lang,
@@ -278,11 +278,13 @@ impl Lane {
                 let heard = now.poll();
                 self.hear(heard);
             }
-            if self.behind.get().is_some() {
+            if self.cut.get().is_some_and(|c| c.1.is_none()) {
                 return Err(too_slow());
             }
             if !more {
-                return self.finish();
+                self.finish()?;
+                // With its device gone it is lost, but not its last words.
+                return self.cut.get().and_then(|c| c.1.clone()).map_or(Ok(()), Err);
             }
             self.change()?;
             self.release(false);

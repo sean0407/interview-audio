@@ -1,13 +1,14 @@
 //! Sound capture, who is speaking, and speech to text on this computer. The
 //! agreed interfaces are in CONTRACT.md; sound stays in memory only.
 
-#[allow(dead_code)] // Until `Session` listens to devices.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Only macOS has devices so far.
 mod capture;
 mod fake;
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
 mod mac;
 mod session;
+#[cfg(test)]
+mod access_tests;
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -76,6 +77,63 @@ pub enum Why {
     NoDevice,
     NoModel,
     Failed(String),
+}
+
+/// What a session may listen to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Device {
+    Microphone,
+    /// What the computer plays. On a Mac it is part of recording the screen.
+    SystemSound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Granted,
+    /// For `SystemSound` on a Mac perhaps only not asked yet.
+    Denied,
+    NotAsked,
+}
+
+/// Whether this app may listen to it. Only looks: never asks the person.
+pub fn access(device: Device) -> Access {
+    #[cfg(target_os = "macos")]
+    return mac::access(device);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = device;
+        Access::Denied
+    }
+}
+
+/// Makes the system ask the person, if it hasn't been decided yet: only after
+/// they pressed a button for it, and not on the thread of the windows, as it
+/// waits for the answer, 60 seconds at most. For the Mac's sound macOS doesn't
+/// tell the answer, so this returns at once: look with [`access`] later; it may
+/// count only once the app is started again. For the microphone a Mac app needs
+/// `NSMicrophoneUsageDescription` in its Info.plist, or macOS ends it.
+pub fn ask(device: Device) -> Access {
+    #[cfg(target_os = "macos")]
+    return mac::ask(device);
+    #[cfg(not(target_os = "macos"))]
+    access(device)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Microphone {
+    /// For [`Input`].
+    pub id: String,
+    pub name: String,
+    /// The computer's own choice, which `None` in [`Input`] stands for.
+    pub is_default: bool,
+}
+
+/// The microphones there are. Needs no permission, and opens none.
+pub fn microphones() -> Vec<Microphone> {
+    #[cfg(target_os = "macos")]
+    return mac::microphones();
+    #[cfg(not(target_os = "macos"))]
+    vec![]
 }
 
 pub enum Input {
