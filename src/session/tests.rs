@@ -332,12 +332,13 @@ fn the_last_words_come_though_the_rest_is_refused() {
 }
 
 /// Two engines end the same sentence a bit differently: it isn't said twice.
-/// One that goes on for longer is. Neither leaves a partial behind.
+/// One that goes on for longer is, and a short answer right after it is another
+/// one. None leaves a partial behind.
 #[test]
 fn a_sentence_that_ends_a_bit_later_is_the_same_one() {
-    for (end, own) in [(1.85, vec!["一"]), (2.0, vec!["一", "one"])] {
+    for (start, end, own) in [(0.5, 1.85, vec!["一"]), (0.5, 2.0, vec!["一", "one"]), (1.4, 1.8, vec!["一", "one"])] {
         let en = |at, what| Line { speaker: Speaker::Theirs, lang: Lang::EnUs, at, what };
-        let span = |end| Span { start: 0.5, end };
+        let span = |end| Span { start, end };
         let lines = vec![
             Line { speaker: Speaker::Theirs, ..mine(1.5, "一", 0.5, 1.4) },
             en(2.5, What::Partial("one and".into(), span(2.4))),
@@ -356,6 +357,29 @@ fn a_sentence_that_ends_a_bit_later_is_the_same_one() {
         let cleared = got.iter().any(|e| matches!(e, Event::Partial { text, .. } if text.is_empty()));
         assert_eq!(cleared, own.len() == 1, "{got:?}");
     }
+}
+
+/// The same when the old words from there on are void: the rest of the sentence
+/// that stays isn't said again, but the short answer right after it is.
+#[test]
+fn a_short_answer_right_after_the_old_words_is_kept() {
+    let line = |lang, at, text: &str, start, end| Line { speaker: Speaker::Theirs, lang, ..mine(at, text, start, end) };
+    let zh = |at, text, start, end| line(Lang::ZhTw, at, text, start, end);
+    let en = |text, start, end| line(Lang::EnUs, 11.5, text, start, end);
+    let s = begin(Odd::None, vec![zh(4.5, "舊", 0.4, 4.0), zh(4.6, "對", 4.0, 4.4), zh(6.5, "舊二", 4.6, 6.0), en("old", 0.4, 4.0), en("yes", 4.0, 4.4), en("two", 5.0, 6.2)]);
+    let mut got = vec![];
+    while lock(&s.shared.theirs).heard_to() < 11.0 {
+        sleep(Duration::from_millis(5));
+    }
+    s.set_lang(Lang::EnUs);
+    wait(&s, &mut got, 20.0, |got| text(got, "two"));
+    got.extend(events(s, 0.0));
+    let new: Vec<_> = got
+        .iter()
+        .skip_while(|e| !matches!(e, Event::Lang { speaker: Speaker::Theirs, .. }))
+        .filter_map(|e| if let Event::Final { speaker: Speaker::Theirs, text, .. } = e { Some(text.as_str()) } else { None })
+        .collect();
+    assert_eq!(new, ["yes", "two"], "{got:?}");
 }
 
 /// Chinese broke, and English hears nothing for so long that the old words are

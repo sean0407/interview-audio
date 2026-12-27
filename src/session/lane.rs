@@ -361,7 +361,9 @@ impl Lane {
 
     fn words(&mut self, at: Instant, mut words: Words) {
         let Span { start, end } = words.span;
-        if start < self.from + EDGE && end <= self.had {
+        // One that only starts there is another one, however short.
+        let had = if start < self.from - EDGE { self.had } else { self.from + EDGE };
+        if start < self.from + EDGE && end <= had {
             // The language before has it. A longer partial of it may be shown.
             words.text.clear();
         }
@@ -564,8 +566,11 @@ impl Lane {
     /// `ear`, which is ready, gets the last seconds, or all that has waited.
     fn hear_again(&self, ear: &mut Ear) -> Result<Trial, Why> {
         let kept = self.recent.first() as f64 / RATE;
-        let from = self.not_inside(if self.now.is_some() { kept.max(self.secs() - AGAIN) } else { kept });
-        ear.fed = ((from * RATE).round() as usize).clamp(self.recent.first(), self.recent.total);
+        let again = if self.now.is_some() { kept.max(self.secs() - AGAIN) } else { kept };
+        // It hears the rest of a sentence that stays too: what it says of that
+        // begins before `from`, unlike a short answer right after it.
+        let from = self.not_inside(again);
+        ear.fed = ((again * RATE).round() as usize).clamp(self.recent.first(), self.recent.total);
         let base = ear.fed as f64 / RATE;
         ear.feed(&self.recent, !self.patient)?;
         Ok(Trial { base, from, since: Instant::now(), words: vec![] })
