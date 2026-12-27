@@ -852,6 +852,26 @@ fn changed_while_opening(langs: &[Lang], hang: Vec<Lang>) -> Vec<Event> {
     got
 }
 
+/// The thread that hands the events on doesn't get its turn before `stop` has to
+/// return: they are not left behind.
+#[test]
+fn stop_brings_what_nobody_handed_on() {
+    let shared = Arc::new(Shared {
+        out: Outbox::default(),
+        want: Mutex::new((0, Lang::ZhTw)),
+        ending: OnceLock::new(),
+        theirs: Mutex::new(Theirs::new(Lang::ZhTw)),
+    });
+    let (to_caller, events) = sync_channel(CHANNEL);
+    let said = |text: &str| Event::Final { speaker: Speaker::Mine, text: text.into(), span: Span { start: 0.0, end: 1.0 } };
+    to_caller.send(said("第一句")).unwrap();
+    shared.out.send(said("第二句"));
+    shared.ending.set((Instant::now() - RETURN, true)).unwrap();
+    let got = Session { shared, events, done: channel().1, sides: vec![(Speaker::Mine, Arc::default())] }.stop();
+    assert_eq!(got, [said("第一句"), said("第二句"), Event::Lost { speaker: Speaker::Mine, why: too_long() }, Event::Stopped]);
+    drop(to_caller);
+}
+
 /// English had opened, but was given up before it heard anything.
 #[test]
 fn a_side_that_only_opened_for_another_language_is_lost() {

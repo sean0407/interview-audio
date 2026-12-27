@@ -238,6 +238,12 @@ impl Session {
             while let Ok(e) = self.events.recv_timeout(left(RETURN)) {
                 got.push(e);
             }
+            // The thread that hands them on is late: what it still has.
+            let rest = self.shared.out.rest();
+            while let Ok(e) = self.events.recv_timeout(Duration::from_millis(if rest.is_empty() { 0 } else { 10 })) {
+                got.push(e);
+            }
+            got.extend(rest);
             if got.last() != Some(&Event::Stopped) {
                 got.push(Event::Stopped);
             }

@@ -79,6 +79,14 @@ impl Outbox {
         }
     }
 
+    /// All that `pump` hasn't taken, in order.
+    pub fn rest(&self) -> Vec<Event> {
+        let mut q = lock(&self.queue);
+        let mut all: Vec<_> = std::mem::take(&mut q.partials).into_iter().chain(std::mem::take(&mut q.others)).collect();
+        all.sort_by_key(|e| e.0);
+        all.into_iter().map(|e| e.1).collect()
+    }
+
     /// Hands them on until `Stopped`, or until the caller is gone.
     pub fn pump(&self, to: SyncSender<Event>) {
         while let Some(e) = self.next() {
