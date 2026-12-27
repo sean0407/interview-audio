@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use super::{Cut, LAST_WORDS, QUEUE, RATE, Shared, TICK, Words, lock, spawn, too_slow};
+use super::{Probe, Cut, LAST_WORDS, QUEUE, RATE, Shared, TICK, Words, lock, spawn, too_slow};
 use crate::{Engine, Event, Heard, Hearing, Lang, Result, Span, Speaker, Why};
 
 /// Seconds that are heard again in a new language, and that a `Hearing` takes
@@ -271,9 +271,19 @@ impl Lane {
     }
 
     fn run(&mut self) -> Result<(), Why> {
+        let (probe, me) = (Probe::of(&self.shared), self.speaker);
+        probe.at(&format!("{me:?} lane runs"));
         self.first = Some(self.open(self.lang));
+        probe.at(&format!("{me:?} spawned opening"));
+        let mut nth = 0;
         loop {
+            nth += 1;
+            let had = self.recent.total;
+            let began = Instant::now();
             let more = self.take_sound();
+            if probe.0.is_some_and(|t| t.elapsed() < Duration::from_secs(12)) && (began.elapsed() > Duration::from_millis(60) || nth <= 3) {
+                probe.at(&format!("{me:?} loop {nth}: take_sound took {:.1} ms for {} samples", began.elapsed().as_secs_f64() * 1000.0, self.recent.total - had));
+            }
             if self.shared.ending.get().is_some_and(|e| !e.1) {
                 // Dropped: nobody waits for the last words.
                 return Ok(());
@@ -502,9 +512,13 @@ impl Lane {
     fn open(&self, lang: Lang) -> Coming {
         let (tx, opening) = channel();
         let engine = self.engine.clone();
+        let (probe, me) = (Probe::of(&self.shared), self.speaker);
         // If it can't start, `opening` is disconnected.
         let _ = spawn("opening", move || {
-            let _ = tx.send(engine.open(lang));
+            probe.at(&format!("{me:?} opening runs"));
+            let opened = engine.open(lang);
+            probe.at(&format!("{me:?} open returned"));
+            let _ = tx.send(opened);
         });
         Coming { lang, stage: Stage::Opening(opening), alive: Instant::now() }
     }
@@ -517,6 +531,7 @@ impl Lane {
                 Err(TryRecvError::Disconnected) => return Err(crashed()),
                 Ok(Err(e)) => return Err(failed(e)),
                 Ok(Ok(h)) => {
+                    Probe::of(&self.shared).at(&format!("{:?} lane sees it open", self.speaker));
                     // With its device gone it is no use to `start`.
                     if self.cut.get().is_none()
                         && let Some(opened) = self.opened.take()

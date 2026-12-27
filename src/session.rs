@@ -66,6 +66,47 @@ impl Words {
     }
 }
 
+/// PROBE: when `start` was called by the test that is looked at, and its `Shared`.
+static PROBED: Mutex<(usize, Option<Instant>)> = Mutex::new((0, None));
+
+#[derive(Clone, Copy)]
+struct Probe(Option<Instant>);
+
+impl Probe {
+    fn new(shared: &Arc<Shared>, t: Instant) -> Probe {
+        if std::thread::current().name().is_some_and(|n| n.contains("hangs_while_opening")) {
+            *lock(&PROBED) = (Arc::as_ptr(shared) as usize, Some(t));
+        }
+        Probe::of(shared)
+    }
+
+    fn of(shared: &Arc<Shared>) -> Probe {
+        let p = lock(&PROBED);
+        Probe(p.1.filter(|_| p.0 == Arc::as_ptr(shared) as usize))
+    }
+
+    fn at(&self, what: &str) {
+        if let Some(t) = self.0 {
+            eprintln!("PROBE {:8.1} ms {what}", t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    /// How long a thread that only sleeps 5 ms at a time is away.
+    fn beat(self) {
+        let Some(t) = self.0 else { return };
+        std::thread::spawn(move || {
+            let (mut last, mut all) = (Instant::now(), vec![]);
+            while t.elapsed() < Duration::from_secs(8) {
+                sleep(Duration::from_millis(5));
+                all.push((last.elapsed().as_secs_f64() * 1000.0, t.elapsed().as_secs_f64()));
+                last = Instant::now();
+            }
+            all.sort_by(|a, b| b.0.total_cmp(&a.0));
+            eprintln!("PROBE beats {}, median {:.1} ms, longest {:.1?}", all.len(), all[all.len() / 2].0, &all[..all.len().min(6)]);
+        });
+    }
+}
+
 struct Shared {
     out: Outbox,
     /// The language asked for, and how many times one was.
@@ -156,12 +197,16 @@ impl Session {
     /// `sound` runs on a thread of its own until the sound or the session is
     /// over, and gives the sinks back.
     fn with(speakers: &[Speaker], patient: bool, began: Instant, lang: Lang, engine: Arc<dyn Engine>, sound: impl FnOnce(Arc<Shared>, Vec<Sink>) -> Vec<Sink> + Send + 'static) -> Result<Session> {
+        let called = Instant::now();
         let shared = Arc::new(Shared {
             out: Outbox::default(),
             want: Mutex::new((0, lang)),
             ending: OnceLock::new(),
             theirs: Mutex::new(Theirs::new(lang)),
         });
+        let probe = Probe::new(&shared, called);
+        probe.at("with");
+        probe.beat();
         let (to_caller, events) = sync_channel(CHANNEL);
         let (working, done) = channel();
         let s = shared.clone();
@@ -179,11 +224,13 @@ impl Session {
                 lane.live();
                 drop(working);
             })?;
+            probe.at(&format!("spawned listening {speaker:?}"));
             Ok(Sink { speaker: *speaker, to: Some(to), cut, patient })
         };
         let sinks = speakers.iter().map(side).collect::<Result<Vec<_>>>()?;
         drop(opened);
         spawn("sound", move || {
+            probe.at("sound runs");
             let sinks = sound(shared.clone(), sinks);
             // A side ends when its sound does.
             while shared.ending.get().is_none() {
@@ -193,12 +240,16 @@ impl Session {
             drop((sinks, working));
         })?;
 
+        probe.at("spawned sound, waits");
         let mut failed = vec![];
         loop {
             match opening.recv_timeout(OPEN.saturating_sub(began.elapsed())) {
                 Ok(Err(why)) => failed.push(why),
                 // One is enough. The other may still turn out `Lost`.
-                Ok(Ok(())) => return Ok(session),
+                Ok(Ok(())) => {
+                    probe.at("start returns");
+                    return Ok(session);
+                }
                 Err(RecvTimeoutError::Timeout) => bail!("the transcriber takes too long to open"),
                 Err(RecvTimeoutError::Disconnected) => bail!("nothing can be transcribed: {}", failed.join("; ")),
             }
