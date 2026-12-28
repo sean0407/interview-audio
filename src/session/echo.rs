@@ -72,8 +72,9 @@ impl Theirs {
 
     /// Whether all that it said until the end of `mine` is written down, with an
     /// engine that never takes a word back: it wrote more after that, or was
-    /// silent since a sentence that is settled. While one is open, silence tells
-    /// nothing: its last words come later than their sound.
+    /// silent since a sentence that is settled. While one is open, silence after it
+    /// tells nothing: its last words come later than their sound. Silence from
+    /// before `mine` began still does: nothing can have come back then.
     pub fn told(&self, mine: &Words, lang: Lang) -> bool {
         let Span { start, end } = mine.span;
         let never = f64::NEG_INFINITY;
