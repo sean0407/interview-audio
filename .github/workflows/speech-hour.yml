@@ -1,6 +1,7 @@
 # An hour of made-up talk on both sides through the engine for Windows, at its
 # own speed and with a change of language every 10 minutes: tests/hour. By hand,
 # or when this file changes on the branch it is made on. No secrets.
+# Run again for: the microphone waits while the other side's sentence is open.
 name: An hour of talk
 on:
   workflow_dispatch:
