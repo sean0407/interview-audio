@@ -718,7 +718,7 @@ fn the_microphone_waits_for_what_the_loudspeakers_side_has_not_written_yet() {
     // and when the sentence is let go, by an engine whose words stay and by any.
     type Loud = &'static [(f64, f64)];
     let all: Loud = &[(-8.0, 1.9)];
-    let cases: [(&str, Loud, Option<(bool, f64)>, f64, f64); 8] = [
+    let cases: [(&str, Loud, Option<(bool, f64)>, f64, f64); 10] = [
         ("nothing written down yet", all, None, 1.0, 1.0),
         ("not that far yet", all, Some((false, -1.0)), 1.0, 1.0),
         ("only just that far: the last word may go on", all, Some((false, 0.1)), 1.0, 1.0),
@@ -726,6 +726,8 @@ fn the_microphone_waits_for_what_the_loudspeakers_side_has_not_written_yet() {
         ("a sentence settled before, and they go on", all, Some((true, -1.0)), 1.0, 1.0),
         ("a sentence settled before, and silence since", &[(-8.0, -0.7)], Some((true, -1.0)), 0.0, 1.0),
         ("silence until later", &[(-8.0, -5.0), (0.5, 1.9)], None, 0.0, 1.0),
+        ("silence, but the last word isn't written down", &[(-8.0, -0.7)], Some((false, -0.4)), 1.0, 1.0),
+        ("a sentence still open, and silence until later", &[(-8.0, -5.0), (0.5, 1.9)], Some((false, -4.8)), 0.0, 1.0),
         ("a word in between that isn't written down", &[(-8.0, -5.0), (-1.0, -0.8)], None, 1.0, 1.0),
     ];
     for (what, loud, wrote, stays, any) in cases {

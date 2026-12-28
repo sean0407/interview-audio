@@ -72,17 +72,19 @@ impl Theirs {
 
     /// Whether all that it said until the end of `mine` is written down, with an
     /// engine that never takes a word back: it wrote more after that, or was
-    /// silent since what it wrote.
+    /// silent since a sentence that is settled. While one is open, silence tells
+    /// nothing: its last words come later than their sound.
     pub fn told(&self, mine: &Words, lang: Lang) -> bool {
         let Span { start, end } = mine.span;
+        let never = f64::NEG_INFINITY;
         // In another language they tell nothing.
         let same = self.lang == lang;
-        let to = match (&self.partial, self.finals.back()) {
-            (Some(open), _) if same => open.span.end - NEAR,
-            (None, Some(last)) if same => last.span.end + TAIL,
-            _ => f64::NEG_INFINITY,
+        let (to, settled) = match (&self.partial, self.finals.back()) {
+            (Some(open), _) if same => (open.span.end - NEAR, never),
+            (None, Some(last)) if same => (last.span.end + TAIL, last.span.end + TAIL),
+            _ => (never, never),
         };
-        to >= end || (self.heard_to >= end + NEAR && !self.sounds(to.max(start - FADED), end + NEAR))
+        to >= end || (self.heard_to >= end + NEAR && !self.sounds(settled.max(start - FADED), end + NEAR))
     }
 
     #[cfg(test)]
