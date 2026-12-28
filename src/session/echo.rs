@@ -37,12 +37,15 @@ pub(super) struct Theirs {
     leaked_at: f64,
     /// Nothing more comes from it.
     pub over: bool,
+    /// Its last words in a language are on their way: the microphone's wait for
+    /// them, however long that takes.
+    pub settles: bool,
 }
 
 impl Theirs {
     pub fn new(lang: Lang) -> Theirs {
         let never = f64::NEG_INFINITY;
-        Theirs { lang, finals: VecDeque::new(), partial: None, heard_to: 0.0, loud: VecDeque::new(), known: never, leaked_at: never, over: false }
+        Theirs { lang, finals: VecDeque::new(), partial: None, heard_to: 0.0, loud: VecDeque::new(), known: never, leaked_at: never, over: false, settles: false }
     }
 
     pub fn sound(&mut self, samples: &[f32], to: f64) {

@@ -5,12 +5,25 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::capture::RATE;
+use crate::capture::{RATE, slipped};
 
 /// Sound that waits for its time, in seconds, together with the piece that comes.
 pub const AHEAD: f64 = 2.0;
 /// A piece that comes this late still follows the one before without a gap.
 pub const LATE: f64 = 0.2;
+
+/// The clock of what makes the sound may run a little fast or slow. That shows
+/// in how far ahead of its time the sound comes, looked at for so many seconds:
+/// single pieces are late as an app's timer is.
+const EVEN: f64 = 10.0;
+/// More than this in that time is no clock, but how the app hands it over.
+const STEP: f64 = 0.02;
+/// Less is let be.
+const SLIP: f64 = 0.001;
+/// Only sound that is handed over as it is made tells of a clock: in pieces no
+/// longer than this, and not so far ahead.
+const SMALL: f64 = 0.25;
+const SOON: f64 = 0.5;
 
 /// Seconds since the session began.
 type Clock = Box<dyn Fn() -> f64 + Send>;
@@ -28,6 +41,51 @@ struct Line {
     finished: bool,
     /// Nobody listens any more.
     over: bool,
+    drift: Drift,
+}
+
+/// How far ahead of its time the sound comes, in samples.
+#[derive(Default)]
+struct Drift {
+    /// As it was first.
+    first: Option<i64>,
+    /// Since when it is looked at now, and the most of it since: a piece may
+    /// come late, but not early.
+    lately: Option<(i64, i64)>,
+    /// So much too long is what was handed over.
+    owed: i64,
+}
+
+impl Drift {
+    /// A piece came at `now`.
+    fn see(&mut self, now: i64, ahead: i64) {
+        let (since, most) = self.lately.map_or((now, ahead), |(since, most)| (since, most.max(ahead)));
+        self.lately = Some((since, most));
+        if self.owed != 0 || now - since < place(EVEN) {
+            return;
+        }
+        self.lately = None;
+        let off = most - *self.first.get_or_insert(most);
+        if off.abs() > place(STEP) {
+            self.first = Some(most);
+        } else if off.abs() > place(SLIP) {
+            self.owed = off;
+        }
+    }
+
+    /// The piece with its part of that put right, by fading over, as with a
+    /// device's clock.
+    fn right(&mut self, samples: &[f32]) -> Option<Vec<f32>> {
+        let most = samples.len() as i64 / 4;
+        let some = self.owed.clamp(-most, most);
+        if some == 0 {
+            return None;
+        }
+        self.owed -= some;
+        // What was seen until now was before that.
+        self.lately = None;
+        Some(slipped(samples, -some))
+    }
 }
 
 fn place(secs: f64) -> i64 {
@@ -109,12 +167,21 @@ impl Feeder {
             return Ok(());
         }
         let start = if now - line.end > place(LATE) { now } else { line.end };
+        let ahead = line.end - now;
+        let right = if line.clock.is_none() || start != line.end || some > place(SMALL) || ahead > place(SOON) {
+            line.drift = Drift::default();
+            None
+        } else {
+            line.drift.see(now, ahead);
+            line.drift.right(samples)
+        };
+        let samples = right.as_deref().unwrap_or(samples);
         // Many small ones are kept as one.
         match line.waits.back_mut() {
             Some((at, last)) if *at + last.len() as i64 == start => last.extend(samples),
             _ => line.waits.push_back((start, samples.iter().copied().collect())),
         }
-        line.end = start + some;
+        line.end = start + samples.len() as i64;
         Ok(())
     }
 

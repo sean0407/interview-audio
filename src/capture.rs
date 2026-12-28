@@ -42,6 +42,11 @@ const SLIP: f64 = 0.0005;
 const EVEN: f64 = 2.0;
 /// Any other rate is a mistake.
 pub(crate) const RATES: std::ops::RangeInclusive<f64> = 4000.0..=768000.0;
+/// No sound is from so many seconds later than now: its time is wrong.
+const FUTURE: f64 = 1.0;
+/// Sound from so many seconds before the last is no uneven packet: the time of
+/// that one was wrong, or another device has another.
+const BACK: f64 = 0.25;
 /// How often `run` looks whether it is to end.
 const TICK: Duration = Duration::from_millis(10);
 /// Packets that `run` takes before it hands on what is ready.
@@ -235,11 +240,13 @@ pub(crate) struct Timeline {
     /// The side whose sound no device has: the app hands it over.
     fed: Option<(usize, Fed)>,
     tell: Option<Tell>,
+    /// The devices' clock when the last packet was taken.
+    now: f64,
 }
 
 /// `s` made longer by `slip` samples, or shorter, without a break: it begins as
 /// `s` does, ends as `s` does, and fades over in between.
-fn slipped(s: &[f32], slip: i64) -> Vec<f32> {
+pub(crate) fn slipped(s: &[f32], slip: i64) -> Vec<f32> {
     let by = slip.unsigned_abs() as usize;
     let (len, both) = (s.len(), s.len().saturating_sub(by));
     let fade = |i: usize, a: f32, b: f32| a + (b - a) * (i as f32 / both.max(1) as f32);
@@ -257,7 +264,7 @@ fn slipped(s: &[f32], slip: i64) -> Vec<f32> {
 impl Timeline {
     /// Its first sample is at `t0`; sound from before that is left out.
     pub fn new(t0: f64, sides: usize) -> Timeline {
-        Timeline { t0, sides: (0..sides).map(|_| Side::default()).collect(), pulled: 0, lost: 0.0, fed: None, tell: None }
+        Timeline { t0, sides: (0..sides).map(|_| Side::default()).collect(), pulled: 0, lost: 0.0, fed: None, tell: None, now: f64::INFINITY }
     }
 
     /// `side` is what the app hands over; `run` takes it, nothing is pushed.
@@ -323,12 +330,19 @@ impl Timeline {
     }
 
     /// Says how loud `samples` from `at` on are, 20 ms at a time. Packets aren't
-    /// quite on time: what was told already isn't told again.
+    /// quite on time: what was told already isn't told again. One whose time
+    /// jumps must not keep the next ones from being told.
     fn loud(&mut self, side: usize, at: f64, rate: f64, samples: &[f32]) {
         let (Some(tell), Some(s)) = (&mut self.tell, self.sides.get_mut(side)) else { return };
         let some = ((rate * FRAME as f64 / RATE) as usize).max(1);
         for (i, piece) in samples.chunks(some).enumerate() {
             let start = at + (i * some) as f64 / rate;
+            if start > self.now - self.t0 + FUTURE {
+                return;
+            }
+            if start < s.told - BACK {
+                s.told = start.max(0.0);
+            }
             let span = Span { start: start.max(s.told), end: start + piece.len() as f64 / rate };
             if span.end > span.start {
                 s.told = span.end;
@@ -529,7 +543,10 @@ pub(crate) fn run(mut timeline: Timeline, sides: usize, from: &Receiver<Caught>,
         let at = now();
         for caught in first.into_iter().chain(from.try_iter().take(AT_ONCE)) {
             match caught {
-                Caught::Sound(side, packet) => timeline.push(side, packet),
+                Caught::Sound(side, packet) => {
+                    timeline.now = now();
+                    timeline.push(side, packet);
+                }
                 Caught::NewDevice(side) if left.contains(&side) => {
                     timeline.new_device(side);
                     later.push_back((timeline.came(side), Out::NewDevice(side)));
@@ -555,6 +572,7 @@ pub(crate) fn run(mut timeline: Timeline, sides: usize, from: &Receiver<Caught>,
     // What has come counts, but nothing more is waited for.
     for caught in from.try_iter().take(AT_ONCE) {
         if let Caught::Sound(side, packet) = caught {
+            timeline.now = now();
             timeline.push(side, packet);
         }
     }

@@ -166,8 +166,8 @@ struct Old {
 enum Over {
     /// The old words from there on are void.
     From(f64),
-    /// All of the old words stay.
-    Now,
+    /// All of the old words stay: they are of the sound up to there.
+    At(f64),
 }
 
 impl Trial {
@@ -291,7 +291,8 @@ impl Lane {
             self.shared.out.send(Event::Lost { speaker: self.speaker, why });
         }
         if self.speaker == Speaker::Theirs {
-            lock(&self.shared.theirs).over = true;
+            let mut theirs = lock(&self.shared.theirs);
+            (theirs.over, theirs.settles) = (true, false);
         }
     }
 
@@ -341,11 +342,10 @@ impl Lane {
         let mut more = true;
         match self.sound.recv_timeout(TICK) {
             Ok(first) => {
-                for s in std::iter::once(first).chain(self.sound.try_iter().take(QUEUE)) {
-                    self.recent.add(&s);
-                    if self.speaker == Speaker::Theirs {
-                        lock(&self.shared.theirs).sound(&s, self.recent.total as f64 / RATE);
-                    }
+                self.get(first);
+                for _ in 0..QUEUE {
+                    let Ok(s) = self.sound.try_recv() else { break };
+                    self.get(s);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -358,6 +358,13 @@ impl Lane {
             self.feed();
         }
         more
+    }
+
+    fn get(&mut self, sound: Vec<f32>) {
+        self.recent.add(&sound);
+        if self.speaker == Speaker::Theirs {
+            lock(&self.shared.theirs).sound(&sound, self.recent.total as f64 / RATE);
+        }
     }
 
     /// No more sound comes than what is on its way.
@@ -488,7 +495,7 @@ impl Lane {
                 }
                 echo.or_else(|| told(&theirs).then_some(false))
             };
-            let late = last || now >= *until || self.held.len() > HELD;
+            let late = last || (now >= *until && !lock(&self.shared.theirs).settles) || self.held.len() > HELD;
             let Some(echo) = clear.or(late.then_some(false)) else { return };
             if let Some((_, mut words)) = self.held.pop_front() {
                 if echo {
@@ -597,11 +604,11 @@ impl Lane {
                 if ready && self.from_now && c.lang == self.target && c.lang != self.lang
                     && let Some(now) = self.now.take()
                 {
-                    // Meanwhile the sound waits: none is left out, none is heard twice.
-                    self.settle(now);
-                    let from = self.secs();
+                    // What comes meanwhile is for the new one: none is left out,
+                    // none is heard twice.
                     ear.fed = self.recent.total;
-                    self.hand_over(c.lang, Trial { base: from, from, since: Instant::now(), words: vec![] }, Over::Now);
+                    let from = self.settle(now);
+                    self.hand_over(c.lang, Trial { base: from, from, since: Instant::now(), words: vec![] }, Over::At(from));
                     // It has nothing to catch up on.
                     (self.now, self.writes) = (Some(ear), None);
                     return Ok(None);
@@ -632,13 +639,10 @@ impl Lane {
         if let Stage::CatchingUp(ear, trial) = c.stage {
             let late = trial.since.elapsed() >= self.engine.catch_up_timeout();
             let over = match self.now.take_if(|_| late && self.writes.is_some()) {
-                Some(now) => {
-                    self.settle(now);
-                    Some(Over::Now)
-                }
+                Some(now) => Some(Over::At(self.settle(now))),
                 // The old one broke. What it said stays, too.
-                None if self.now.is_none() && self.from_now && c.lang == self.target && c.lang != self.lang => Some(Over::Now),
-                None => self.caught_up(&trial).or(late.then_some(Over::Now)),
+                None if self.now.is_none() && self.from_now && c.lang == self.target && c.lang != self.lang => Some(Over::At(self.secs())),
+                None => self.caught_up(&trial).or(late.then_some(Over::At(self.secs()))),
             };
             let Some(over) = over else {
                 return Ok(Some(Coming { stage: Stage::CatchingUp(ear, trial), ..c }));
@@ -654,12 +658,36 @@ impl Lane {
     }
 
     /// All that `now` still has to say of the sound so far, before another takes
-    /// over from it.
-    fn settle(&mut self, now: Ear) {
-        let heard = self.last_words(now, self.end_began());
+    /// over from it. Up to where that is: more comes meanwhile.
+    fn settle(&mut self, now: Ear) -> f64 {
+        let (to, since, theirs) = (self.secs(), self.end_began(), self.speaker == Speaker::Theirs);
+        if theirs {
+            lock(&self.shared.theirs).settles = true;
+        }
+        let heard = self.last_words(now, since);
         self.hear(heard);
         if self.broken.is_none() {
-            self.cut.heard(self.base, self.secs());
+            self.cut.heard(self.base, to);
+        }
+        if theirs {
+            lock(&self.shared.theirs).settles = false;
+        }
+        // The held words go on with the change, so they are compared before.
+        while !self.held.is_empty() && lock(&self.shared.theirs).settles && !self.too_late(since) {
+            sleep(TICK / 4);
+            self.get_more();
+            self.release(false);
+        }
+        to
+    }
+
+    /// The sound goes on while something is waited for, and with it what is known
+    /// of an echo. Never more than a new engine takes at once.
+    fn get_more(&mut self) {
+        while self.recent.samples.len() < (2.0 * AGAIN * RATE) as usize
+            && let Ok(sound) = self.sound.try_recv()
+        {
+            self.get(sound);
         }
     }
 
@@ -715,14 +743,13 @@ impl Lane {
         // What of the old one stays though nobody will settle it any more.
         let stays = |w: &Words| match over {
             Over::From(from) => w.span.end <= from,
-            Over::Now => true,
+            Over::At(_) => true,
         };
         if let Some(rest) = self.partial.take_if(|w| stays(w)) {
             self.words(Instant::now() + WAIT, Words { settled: true, ..rest });
         }
         let from = match over {
-            Over::From(from) => from,
-            Over::Now => self.secs(),
+            Over::From(from) | Over::At(from) => from,
         };
         if lang != self.lang {
             self.held.retain(|(_, w)| w.settled && w.span.start < from);
@@ -893,7 +920,7 @@ impl Lane {
             }
         }
         if !trial.words.is_empty() {
-            self.hand_over(c.lang, trial, Over::Now);
+            self.hand_over(c.lang, trial, Over::At(self.secs()));
         }
         through
     }
@@ -906,7 +933,10 @@ impl Lane {
                 Ok(heard) => return heard,
                 Err(RecvTimeoutError::Disconnected) => return vec![Heard::Failed(crashed())],
                 Err(RecvTimeoutError::Timeout) if self.too_late(since) => return vec![Heard::Failed(Why::Failed("the transcriber took too long to finish".into()))],
-                Err(RecvTimeoutError::Timeout) => self.release(false),
+                Err(RecvTimeoutError::Timeout) => {
+                    self.get_more();
+                    self.release(false);
+                }
             }
         }
     }

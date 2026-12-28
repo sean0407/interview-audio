@@ -17,16 +17,17 @@ mod tests;
 #[cfg(test)]
 mod wiring_tests;
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 
-use crate::capture::{self, Caught, Devices, FRAME, Nothing, Out, RATE, Timeline, Wanted, peak};
+use crate::capture::{self, Caught, Devices, FRAME, Missing, Nothing, Out, RATE, Timeline, Wanted, peak};
 use crate::{Engine, Event, Input, Lang, Level, Mic, Result, Source, Span, Speaker, Why};
 use echo::Theirs;
 use gate::{EARLY, Gate};
@@ -41,8 +42,10 @@ const TICK: Duration = Duration::from_millis(20);
 const QUEUE: usize = if cfg!(test) { 200 } else { 512 };
 /// `start` waits for a side to open, 10 seconds with what is around it.
 const OPEN: Duration = Duration::from_millis(9500);
-/// And for a microphone when it has the app's sound anyway: the transcriber
-/// still needs its part of that.
+/// With the app's sound it waits no longer than this for a microphone, so that
+/// the transcriber has the rest of that. The microphone may still come until
+/// `MIC`: then it is `Lost`.
+const SOON: Duration = Duration::from_secs(1);
 const MIC: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 7 });
 /// A side that doesn't keep up has this long to hand over what it understood.
 const STUCK: Duration = Duration::from_secs(2);
@@ -89,6 +92,49 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<()> {
     std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).context("starting a thread")
+}
+
+/// What listens until it is dropped, and what it can't listen to.
+type Listening = (Box<dyn Send>, Missing);
+
+const NOT_OPENED: &str = "opening the devices failed";
+
+/// Why the only device can't be had.
+fn reason(e: &anyhow::Error) -> Why {
+    e.downcast_ref::<Nothing>().and_then(|n| n.0.first()).map_or_else(|| Why::Failed(format!("{e:#}")), |m| m.1.clone())
+}
+
+/// A microphone that takes its time, while the app's sound goes on.
+struct Opening {
+    told: Receiver<Result<Listening>>,
+    until: Instant,
+    to: SyncSender<Caught>,
+}
+
+impl Opening {
+    /// Itself while it still takes. What listens goes to `capture`.
+    fn look(self, capture: &RefCell<Box<dyn Send>>) -> Option<Opening> {
+        let lost = match self.told.try_recv() {
+            Err(TryRecvError::Empty) if Instant::now() < self.until => return Some(self),
+            Ok(Ok((listens, missing))) => {
+                capture.replace(listens);
+                missing.into_iter().next().map(|m| m.1)
+            }
+            Ok(Err(e)) => Some(reason(&e)),
+            Err(TryRecvError::Disconnected) => Some(Why::Failed(NOT_OPENED.into())),
+            Err(TryRecvError::Empty) => {
+                // If it opens after all, it is closed where it was opened; or, if
+                // it just did, there: that may take a moment.
+                let told = self.told;
+                let _ = spawn("closing devices", move || drop(told));
+                Some(Why::Failed("the devices take too long to open".into()))
+            }
+        };
+        if let Some(why) = lost {
+            let _ = self.to.try_send(Caught::Lost(1, why));
+        }
+        None
+    }
 }
 
 pub(crate) struct Session {
@@ -156,19 +202,23 @@ impl Session {
         if !nothing {
             spawn("opening devices", move || drop(tell.send(d.listen(wanted, to))))?;
         }
-        let opened = || match told.recv_timeout(if fed.is_some() { MIC } else { OPEN }) {
-            Ok(listening) => listening,
-            Err(RecvTimeoutError::Timeout) => bail!("the devices take too long to open"),
-            Err(RecvTimeoutError::Disconnected) => bail!("opening the devices failed"),
-        };
-        let (capture, missing): (Box<dyn Send>, _) = match if nothing { Ok((Box::new(()) as _, vec![])) } else { opened() } {
-            Ok(listening) => listening,
-            // The app's sound goes on without its microphone.
-            Err(e) if fed.is_some() => {
-                let why = e.downcast_ref::<Nothing>().and_then(|n| n.0.first()).map_or_else(|| Why::Failed(format!("{e:#}")), |m| m.1.clone());
-                (Box::new(()), vec![(1, why)])
+        let mut opening = None;
+        let (capture, missing): Listening = if nothing {
+            (Box::new(()), vec![])
+        } else {
+            match told.recv_timeout(if fed.is_some() { SOON } else { OPEN }) {
+                Ok(Ok(listening)) => listening,
+                // The app's sound goes on without its microphone.
+                Ok(Err(e)) if fed.is_some() => (Box::new(()), vec![(1, reason(&e))]),
+                Ok(Err(e)) => return Err(e),
+                Err(RecvTimeoutError::Timeout) if fed.is_some() => {
+                    opening = Some(Opening { told, until: began + MIC, to: again.clone() });
+                    (Box::new(()), vec![])
+                }
+                Err(RecvTimeoutError::Timeout) => bail!("the devices take too long to open"),
+                Err(RecvTimeoutError::Disconnected) if fed.is_some() => (Box::new(()), vec![(1, Why::Failed(NOT_OPENED.into()))]),
+                Err(RecvTimeoutError::Disconnected) => bail!(NOT_OPENED),
             }
-            Err(e) => return Err(e),
         };
         let there: Vec<Speaker> = speakers.iter().enumerate().filter(|(i, _)| missing.iter().all(|m| m.0 != *i)).map(|s| *s.1).collect();
         if there.is_empty() {
@@ -192,7 +242,11 @@ impl Session {
                 timeline = timeline.feed(0, fed);
             }
             let all_lost = AtomicBool::new(false);
-            let ending = || shared.ending.get().is_some() || all_lost.load(SeqCst);
+            let (capture, opening) = (RefCell::new(capture), RefCell::new(opening));
+            let ending = || {
+                opening.replace_with(|o| o.take().and_then(|o| o.look(&capture)));
+                shared.ending.get().is_some() || all_lost.load(SeqCst)
+            };
             capture::run(timeline, speakers.len(), &caught, || devices.now(), ending, |out| match out {
                 Out::Frame(frame) => all_lost.store(!feed.give(speakers.iter().copied().zip(frame).collect()), SeqCst),
                 Out::NewDevice(_) => feed.forget_echo(),
@@ -202,7 +256,7 @@ impl Session {
             let mut sinks = feed.sinks;
             // The last words are written while the devices end.
             sinks.iter_mut().for_each(|s| s.to = None);
-            drop(capture);
+            drop((capture, opening));
             sinks
         })?;
         session.shared.live.begins(now, closer);
