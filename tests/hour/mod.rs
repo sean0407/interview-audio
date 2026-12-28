@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use interview_audio::{Event, Input, Lang, Session, Speaker};
 
+use super::times::{Begins, look};
 use super::{EN, MINE, RATE, THEIRS, ZH, folder, none_lost, silence, wav, x_asr};
 
 /// Between two sentences, in seconds. The model takes 0.7 for an end.
@@ -208,7 +209,7 @@ fn an_hour_of_talk() {
     println!("memory, MB: {:?}", used.iter().map(|m| m.round()).collect::<Vec<_>>());
 
     let mut wrong = vec![];
-    let mut at_first = std::collections::HashMap::new();
+    let mut times: Vec<Begins> = vec![];
     let mut slowest = (f64::MIN, THEIRS, "");
     for block in 0..BLOCKS {
         for speaker in [THEIRS, MINE] {
@@ -222,12 +223,10 @@ fn an_hour_of_talk() {
             let rate = errors as f64 / want.len().max(1) as f64;
             // Where it says a sentence begins, and when it is settled.
             let begins = |s: &Said| finals.iter().map(|w| w.2 - s.start).min_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(f64::INFINITY);
-            let off: Vec<(&str, f64)> = here.iter().filter(|s| s.before > 1.5).map(|s| (s.clip.as_str(), begins(s))).collect();
-            // Each clip against itself, the first time it was said: some words
-            // always come later than others.
-            let mut moved: Vec<f64> = off.iter().map(|(clip, at)| at - *at_first.entry((speaker == MINE, *clip)).or_insert(*at)).collect();
-            moved.sort_by(f64::total_cmp);
-            let drift = moved.get(moved.len() / 2).copied().unwrap_or(0.0);
+            times.extend(here.iter().filter(|s| s.before > 1.5).map(|s| {
+                let speaker = if speaker == MINE { "Mine" } else { "Theirs" };
+                Begins { speaker, block, clip: s.clip.clone(), at: s.start, off: begins(s) }
+            }));
             let late: Vec<f64> = here
                 .iter()
                 .filter(|s| s.after > 3.4)
@@ -238,21 +237,25 @@ fn an_hour_of_talk() {
                     slowest = (*late, speaker, &s.text);
                 }
             }
-            let most = off.iter().fold(0.0f64, |m, x| m.max(x.1.abs()));
+            let most = times.iter().filter(|t| t.block == block && (t.speaker == "Mine") == (speaker == MINE)).fold(0.0f64, |m, t| m.max(t.off.abs()));
             println!(
-                "block {block} {speaker:?}: {} sentences, {:.1}% of {} tokens wrong, at most {missing} missing and {more} too many in a row; begins at most {most:.2} s off, {drift:+.2} s from the first time; settled at most {:.2} s after its end",
+                "block {block} {speaker:?}: {} sentences, {:.1}% of {} tokens wrong, at most {missing} missing and {more} too many in a row; begins at most {most:.2} s off; settled at most {:.2} s after its end",
                 here.len(), rate * 100.0, want.len(), late.iter().fold(f64::MIN, |m, x| m.max(*x))
             );
             if rate > 0.2 || missing >= 8 || more >= 8 {
                 wrong.push(format!("block {block} {speaker:?}: words lost or said twice\nwant {want:?}\nhave {:?}", finals.iter().map(|w| (&w.1, w.2, w.3)).collect::<Vec<_>>()));
             }
-            if most > 1.0 || drift.abs() > 0.1 {
-                wrong.push(format!("block {block} {speaker:?}: its times are off: {off:.2?}, moved {moved:.2?}"));
-            }
             if late.iter().any(|l| !(0.0..3.0).contains(l)) {
                 wrong.push(format!("block {block} {speaker:?}: settled too late or never: {late:.2?}\n{:?}", finals.iter().map(|w| (&w.1, w.2, w.3, w.4)).collect::<Vec<_>>()));
             }
         }
+    }
+    let (lines, off) = look(&times, length);
+    lines.iter().for_each(|l| println!("{l}"));
+    wrong.extend(off);
+    // As tests/data/begins.tsv has them.
+    for t in &times {
+        println!("begins\t{}\t{}\t{}\t{:.1}\t{:.2}", t.speaker, t.block, t.clip, t.at, t.off);
     }
     let (late, speaker, text) = slowest;
     println!("slowest: {speaker:?} settled {late:.2} s after its end: {text}");

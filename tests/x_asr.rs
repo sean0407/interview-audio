@@ -7,6 +7,7 @@
 
 mod hearing;
 mod hour;
+mod times;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};

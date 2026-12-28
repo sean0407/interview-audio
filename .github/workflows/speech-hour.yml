@@ -27,17 +27,29 @@ jobs:
       - uses: ./.github/actions/windows-engine
       # Each has to be run: a name that fits no test passes too.
       # A short one first: what is wrong at once needn't take an hour.
-      - run: |
-          SPEECH_MINUTES=6 cargo test --locked --features local --test x_asr an_hour_of_talk -- --ignored --nocapture 2>&1 | tee hour.txt
-          grep -q "^test result: ok. 1 passed" hour.txt
-      # Whether more of the loudspeakers' words get through as the person's.
-      - run: |
+      - id: short
+        run: |
+          SPEECH_MINUTES=6 cargo test --locked --features local --test x_asr an_hour_of_talk -- --ignored --nocapture 2>&1 | tee short.txt
+          grep -q "^test result: ok. 1 passed" short.txt
+      # Whether more of the loudspeakers' words get through as the person's:
+      # nothing that the short one may find wrong changes that.
+      - if: ${{ !cancelled() && steps.short.outcome != 'skipped' }}
+        run: |
           cargo test --locked --features local --lib no_more_echoes -- --ignored --nocapture 2>&1 | tee echoes.txt
           grep -q "^test result: ok. 1 passed" echoes.txt
-      - run: |
+      # And they don't change what an hour shows.
+      - if: ${{ !cancelled() && steps.short.outcome == 'success' }}
+        run: |
           cargo test --locked --features local --test x_asr an_hour_of_talk -- --ignored --nocapture 2>&1 | tee hour.txt
           grep -q "^test result: ok. 1 passed" hour.txt
-      - if: always()
-        run: grep -E "^(block|memory|slowest|test )" hour.txt >> "$GITHUB_STEP_SUMMARY"
-      - if: always()
-        run: grep -E "^echoes" echoes.txt >> "$GITHUB_STEP_SUMMARY"
+      # What wasn't run is said, and is no failure of this step.
+      - if: ${{ !cancelled() }}
+        run: |
+          for part in short echoes hour; do
+            echo "### $part"
+            if [ -f $part.txt ]; then
+              grep -E "^(block|times|memory|slowest|echoes|test )" $part.txt || echo "it wrote nothing of use"
+            else
+              echo "not run"
+            fi
+          done >> "$GITHUB_STEP_SUMMARY"
