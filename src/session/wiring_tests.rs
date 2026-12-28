@@ -9,6 +9,7 @@ use crate::{Heard, Hearing};
 
 /// What OpenWhy needs: one side alone, how loud it is, sound of its own.
 mod sides;
+mod gaps;
 
 /// As long as the computer has been on.
 const UP: f64 = 54321.0;
@@ -864,6 +865,7 @@ fn stop_brings_what_nobody_handed_on() {
         want: Mutex::new((0, Lang::ZhTw)),
         ending: OnceLock::new(),
         theirs: Mutex::new(Theirs::new(Lang::ZhTw)),
+        live: Live::default(),
     });
     let (to_caller, events) = sync_channel(CHANNEL);
     let said = |text: &str| Event::Final { speaker: Speaker::Mine, text: text.into(), span: Span { start: 0.0, end: 1.0 } };

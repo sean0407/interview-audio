@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::{Retained, autoreleasepool};
@@ -27,7 +27,7 @@ use objc2_screen_capture_kit::*;
 
 use super::access::{access, default_microphone};
 use crate::capture::kept::{AGAIN, How, Kept, LOOK, Patience, failed};
-use crate::capture::{Caught, Devices, KEEP, Layout, Missing, Packet, RATE, WAIT, Wanted, decode};
+use crate::capture::{Caught, Devices, KEEP, Layout, Missing, Nothing, Packet, RATE, WAIT, Wanted, decode};
 use crate::{Access, Device, Result, Why};
 
 /// How often it is looked whether it is to end.
@@ -68,7 +68,7 @@ impl Devices for Mac {
         let capture = Capture { ending, done };
         let missing: Missing = told.recv().context("listening to this Mac")?;
         if missing.len() == all {
-            bail!("nothing to listen to: {}", missing.iter().map(|m| format!("{:?}", m.1)).collect::<Vec<_>>().join(", "));
+            return Err(Nothing(missing).into());
         }
         Ok((Box::new(capture), missing))
     }

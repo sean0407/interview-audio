@@ -39,6 +39,7 @@ fn fed(theirs: &[f32], mine: &[f32]) -> Vec<f32> {
         want: Mutex::new((0, Lang::ZhTw)),
         ending: OnceLock::new(),
         theirs: Mutex::new(Theirs::new(Lang::ZhTw)),
+        live: Live::default(),
     };
     let (sinks, mut from): (Vec<_>, Vec<_>) = [Speaker::Theirs, Speaker::Mine]
         .map(|speaker| {
@@ -115,7 +116,7 @@ fn the_peaks_of_an_echo_are_left_out_too() {
 /// asked for right at the beginning finds the same sound on both sides.
 #[test]
 fn without_an_echo_nothing_waits() {
-    let shared = Shared { out: Outbox::default(), want: Mutex::new((0, Lang::ZhTw)), ending: OnceLock::new(), theirs: Mutex::new(Theirs::new(Lang::ZhTw)) };
+    let shared = Shared { out: Outbox::default(), want: Mutex::new((0, Lang::ZhTw)), ending: OnceLock::new(), theirs: Mutex::new(Theirs::new(Lang::ZhTw)), live: Live::default() };
     let (to, from) = sync_channel(10);
     let mut feed = Feed::new(&shared, vec![Sink { speaker: Speaker::Mine, to: Some(to), cut: Arc::default(), patient: false }]);
     for _ in 0..3 {

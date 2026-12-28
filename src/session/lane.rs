@@ -204,6 +204,8 @@ pub(super) struct Lane {
     target: Lang,
     /// The last wish that was seen.
     asked: u64,
+    /// It takes nothing back: `target` hears only what comes after the old words.
+    from_now: bool,
     /// None until one is ready, or if it broke; its first sample is at `base`
     /// seconds, and its words count from `from` on.
     now: Option<Ear>,
@@ -250,6 +252,7 @@ impl Lane {
             lang,
             target: lang,
             asked: 0,
+            from_now: false,
             now: None,
             base: 0.0,
             from: 0.0,
@@ -498,10 +501,14 @@ impl Lane {
 
     /// One step towards the language it should be in.
     fn change(&mut self) -> Result<(), Why> {
-        let (asked, lang) = *lock(&self.shared.want);
+        let want = lock(&self.shared.want);
+        let ((asked, lang), from_now) = (*want, self.shared.live.takes_nothing_back(want.0));
+        drop(want);
         let new = asked != self.asked;
         if new {
-            (self.asked, self.target) = (asked, lang);
+            (self.asked, self.target, self.from_now) = (asked, lang, from_now);
+            // One that hears the last seconds again would say them twice.
+            self.next.take_if(|c| from_now && matches!(c.stage, Stage::CatchingUp(..)));
         }
         if self.target == self.lang
             && let Some(why) = self.broken.take()
@@ -587,6 +594,18 @@ impl Lane {
                         Heard::Partial(..) | Heard::Final(..) => {}
                     }
                 }
+                if ready && self.from_now && c.lang == self.target && c.lang != self.lang
+                    && let Some(now) = self.now.take()
+                {
+                    // Meanwhile the sound waits: none is left out, none is heard twice.
+                    self.settle(now);
+                    let from = self.secs();
+                    ear.fed = self.recent.total;
+                    self.hand_over(c.lang, Trial { base: from, from, since: Instant::now(), words: vec![] }, Over::Now);
+                    // It has nothing to catch up on.
+                    (self.now, self.writes) = (Some(ear), None);
+                    return Ok(None);
+                }
                 if ready {
                     let trial = self.hear_again(&mut ear);
                     if !self.ends() {
@@ -614,13 +633,11 @@ impl Lane {
             let late = trial.since.elapsed() >= self.engine.catch_up_timeout();
             let over = match self.now.take_if(|_| late && self.writes.is_some()) {
                 Some(now) => {
-                    let heard = self.last_words(now, self.end_began());
-                    self.hear(heard);
-                    if self.broken.is_none() {
-                        self.cut.heard(self.base, self.secs());
-                    }
+                    self.settle(now);
                     Some(Over::Now)
                 }
+                // The old one broke. What it said stays, too.
+                None if self.now.is_none() && self.from_now && c.lang == self.target && c.lang != self.lang => Some(Over::Now),
                 None => self.caught_up(&trial).or(late.then_some(Over::Now)),
             };
             let Some(over) = over else {
@@ -634,6 +651,16 @@ impl Lane {
             return Err(Why::Failed("the transcriber took too long to load".into()));
         }
         Ok(Some(c))
+    }
+
+    /// All that `now` still has to say of the sound so far, before another takes
+    /// over from it.
+    fn settle(&mut self, now: Ear) {
+        let heard = self.last_words(now, self.end_began());
+        self.hear(heard);
+        if self.broken.is_none() {
+            self.cut.heard(self.base, self.secs());
+        }
     }
 
     /// `ear`, which is ready, is to get the last seconds, or all that has waited.

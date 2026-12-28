@@ -268,7 +268,7 @@ fn the_new_language_goes_on_from_a_broken_old_one() {
 /// that takes half a second: most of it still waits when it is `Ready`. Then
 /// `on_ready`; the events until `enough`.
 fn with_much_waiting(engine: Arc<dyn Engine>, on_ready: impl Fn(&Shared), enough: impl Fn(&[Event]) -> bool) -> Vec<Event> {
-    let shared = Arc::new(Shared { out: Outbox::default(), want: Mutex::new((0, Lang::ZhTw)), ending: OnceLock::new(), theirs: Mutex::new(Theirs::new(Lang::ZhTw)) });
+    let shared = Arc::new(Shared { out: Outbox::default(), want: Mutex::new((0, Lang::ZhTw)), ending: OnceLock::new(), theirs: Mutex::new(Theirs::new(Lang::ZhTw)), live: Live::default() });
     let (to, sound) = sync_channel(4000);
     let mut to = Some(to);
     voice(Speaker::Theirs, 40.0).chunks(FRAME).for_each(|s| to.as_ref().unwrap().send(s.to_vec()).unwrap());

@@ -14,6 +14,7 @@ use Lang::{EnUs, ZhTw};
 
 use super::super::Sink;
 use super::super::echo::Theirs;
+use super::super::live::Live;
 use super::super::outbox::Outbox;
 use super::*;
 
@@ -230,6 +231,7 @@ impl Side {
             want: Mutex::new((0, ZhTw)),
             ending: OnceLock::new(),
             theirs: Mutex::new(Theirs::new(ZhTw)),
+            live: Live::default(),
         });
         let (to, sound) = sync_channel(QUEUE);
         let cut: Arc<Cut> = Arc::default();

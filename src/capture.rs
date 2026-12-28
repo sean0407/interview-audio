@@ -13,9 +13,10 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::thread::sleep;
 use std::time::Duration;
 
-use crate::{Result, Why};
+use crate::{Fed, Result, Span, Why};
 
 pub(crate) mod kept;
 #[cfg(test)]
@@ -92,6 +93,11 @@ pub(crate) struct Packet {
     /// Samples a second, as the device calls it.
     pub rate: f64,
     pub samples: Vec<f32>,
+}
+
+/// The largest sample, 0 to 1; one that is no number is silence.
+pub(crate) fn peak(samples: &[f32]) -> f32 {
+    samples.iter().filter(|v| v.is_finite()).fold(0.0, |m, v| v.abs().max(m)).min(1.0)
 }
 
 // ---- the rate ----
@@ -212,7 +218,12 @@ struct Side {
     ready: VecDeque<f32>,
     stream: Option<Stream>,
     ended: bool,
+    /// How loud it was has been told up to there, in seconds.
+    told: f64,
 }
+
+/// Told how loud a moment of a side was.
+type Tell = Box<dyn FnMut(usize, Span, f32)>;
 
 /// Puts the packets of one or two sides where they belong.
 pub(crate) struct Timeline {
@@ -221,6 +232,9 @@ pub(crate) struct Timeline {
     /// Samples that were handed on, of each side.
     pulled: i64,
     lost: f64,
+    /// The side whose sound no device has: the app hands it over.
+    fed: Option<(usize, Fed)>,
+    tell: Option<Tell>,
 }
 
 /// `s` made longer by `slip` samples, or shorter, without a break: it begins as
@@ -243,7 +257,20 @@ fn slipped(s: &[f32], slip: i64) -> Vec<f32> {
 impl Timeline {
     /// Its first sample is at `t0`; sound from before that is left out.
     pub fn new(t0: f64, sides: usize) -> Timeline {
-        Timeline { t0, sides: (0..sides).map(|_| Side::default()).collect(), pulled: 0, lost: 0.0 }
+        Timeline { t0, sides: (0..sides).map(|_| Side::default()).collect(), pulled: 0, lost: 0.0, fed: None, tell: None }
+    }
+
+    /// `side` is what the app hands over; `run` takes it, nothing is pushed.
+    pub fn feed(mut self, side: usize, fed: Fed) -> Timeline {
+        self.fed = Some((side, fed));
+        self
+    }
+
+    /// Tells how loud every side is as soon as its sound is here: `pull` may
+    /// wait for the other one.
+    pub fn tell(mut self, tell: impl FnMut(usize, Span, f32) + 'static) -> Timeline {
+        self.tell = Some(Box::new(tell));
+        self
     }
 
     /// Never fails: a packet whose time or rate makes no sense mustn't harm
@@ -267,6 +294,7 @@ impl Timeline {
         for v in samples.iter_mut().filter(|v| !v.is_finite()) {
             *v = 0.0;
         }
+        self.loud(side, at, rate, &samples);
 
         let follows = self.sides[side].stream.as_ref().is_some_and(|s| s.rate == rate && (at - s.next).abs() < JUMP);
         if !follows {
@@ -292,6 +320,40 @@ impl Timeline {
         let to = stream.to;
         stream.to += out.len() as i64;
         self.put(side, to, &out);
+    }
+
+    /// Says how loud `samples` from `at` on are, 20 ms at a time. Packets aren't
+    /// quite on time: what was told already isn't told again.
+    fn loud(&mut self, side: usize, at: f64, rate: f64, samples: &[f32]) {
+        let (Some(tell), Some(s)) = (&mut self.tell, self.sides.get_mut(side)) else { return };
+        let some = ((rate * FRAME as f64 / RATE) as usize).max(1);
+        for (i, piece) in samples.chunks(some).enumerate() {
+            let start = at + (i * some) as f64 / rate;
+            let span = Span { start: start.max(s.told), end: start + piece.len() as f64 / rate };
+            if span.end > span.start {
+                s.told = span.end;
+                tell(side, span, peak(piece));
+            }
+        }
+    }
+
+    /// What the app handed over, up to `now`: the rest isn't heard yet. Where it
+    /// can't hand over anything any more is silence, for which nobody waits.
+    fn take_fed(&mut self, now: f64) {
+        let Some((side, fed)) = &self.fed else { return };
+        let (side, (pieces, quiet)) = (*side, fed.take(now - self.t0));
+        for (to, mut samples) in pieces {
+            for v in samples.iter_mut().filter(|v| !v.is_finite()) {
+                *v = 0.0;
+            }
+            self.loud(side, to as f64 / RATE, RATE, &samples);
+            self.put(side, to, &samples);
+        }
+        let (pulled, Some(s)) = (self.pulled, self.sides.get_mut(side)) else { return };
+        let silent = quiet.map_or(0, |to| (to - pulled).clamp(0, (KEEP * RATE) as i64)) as usize;
+        if silent > s.ready.len() {
+            s.ready.resize(silent, f32::NAN);
+        }
     }
 
     /// The packets from `at` on don't go with those before.
@@ -320,11 +382,13 @@ impl Timeline {
 
     /// Where nothing is yet: what came first stays.
     fn put(&mut self, side: usize, to: i64, samples: &[f32]) {
+        // What the app hands over is limited there, and none of it is left out.
+        let most = if self.fed.as_ref().is_some_and(|f| f.0 == side) { usize::MAX } else { (KEEP * RATE) as usize };
         let ready = &mut self.sides[side].ready;
         for (i, v) in samples.iter().enumerate() {
             // What is too late is left out.
             let Ok(at) = usize::try_from(to + i as i64 - self.pulled) else { continue };
-            if at >= (KEEP * RATE) as usize {
+            if at >= most {
                 self.lost += (samples.len() - i) as f64 / RATE;
                 return;
             }
@@ -403,6 +467,18 @@ pub(crate) struct Wanted {
 /// The sides that can't be had, and why.
 pub(crate) type Missing = Vec<(usize, Why)>;
 
+/// The error of `listen` when none can be had: it says why for each.
+#[derive(Debug)]
+pub(crate) struct Nothing(pub Missing);
+
+impl std::fmt::Display for Nothing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "nothing to listen to: {}", self.0.iter().map(|m| format!("{:?}", m.1)).collect::<Vec<_>>().join(", "))
+    }
+}
+
+impl std::error::Error for Nothing {}
+
 /// The computer's devices, or a test's.
 pub(crate) trait Devices: Send + Sync {
     /// The clock of the packets' times.
@@ -410,7 +486,8 @@ pub(crate) trait Devices: Send + Sync {
 
     /// Listens until what it returns is dropped, which takes at most 2 seconds.
     /// Never waits for `to`. A side that can't be had is in `Missing`, one that
-    /// goes away later is `Caught::Lost`; an error if none can be had.
+    /// goes away later is `Caught::Lost`; an error, [`Nothing`], if none can be
+    /// had.
     fn listen(&self, wanted: Wanted, to: SyncSender<Caught>) -> Result<(Box<dyn Send>, Missing)>;
 }
 
@@ -433,7 +510,8 @@ pub(crate) enum Out {
 
 /// Runs `timeline` from what comes in `from` until `ending` says so or no side
 /// is left. If `from` is disconnected before that, every side that is left is
-/// `Lost`. Each side is `Lost` at most once, after the sound that came before.
+/// `Lost`, but for the one that the app feeds: that one goes on. Each side is
+/// `Lost` at most once, after the sound that came before.
 /// `now` is the devices' clock.
 pub(crate) fn run(mut timeline: Timeline, sides: usize, from: &Receiver<Caught>, now: impl Fn() -> f64, ending: impl Fn() -> bool, mut out: impl FnMut(Out)) {
     let mut left: Vec<usize> = (0..sides).collect();
@@ -442,6 +520,10 @@ pub(crate) fn run(mut timeline: Timeline, sides: usize, from: &Receiver<Caught>,
     while !ending() && !left.is_empty() {
         let first = from.recv_timeout(TICK);
         let gone = matches!(first, Err(RecvTimeoutError::Disconnected));
+        if gone && timeline.fed.is_some() {
+            // Nothing else makes it wait.
+            sleep(TICK);
+        }
         // Before the rest is taken: were it after, and this thread had to wait
         // in between, what came meanwhile would be late though it is there.
         let at = now();
@@ -461,11 +543,13 @@ pub(crate) fn run(mut timeline: Timeline, sides: usize, from: &Receiver<Caught>,
             }
         }
         if gone {
-            for side in left.drain(..) {
+            let fed = timeline.fed.as_ref().map(|f| f.0);
+            for side in left.extract_if(.., |s| Some(*s) != fed) {
                 timeline.end(side);
                 later.push_back((timeline.came(side), Out::Lost(side, Why::Failed("the capture ended by itself".into()))));
             }
         }
+        timeline.take_fed(at);
         hand_on(&mut timeline, at, &mut later, &mut out);
     }
     // What has come counts, but nothing more is waited for.
@@ -474,7 +558,9 @@ pub(crate) fn run(mut timeline: Timeline, sides: usize, from: &Receiver<Caught>,
             timeline.push(side, packet);
         }
     }
-    hand_on(&mut timeline, now() + WAIT, &mut later, &mut out);
+    let at = now();
+    timeline.take_fed(at);
+    hand_on(&mut timeline, at + WAIT, &mut later, &mut out);
     later.into_iter().for_each(|(_, o)| out(o));
     if timeline.lost() > 0.0 {
         eprintln!("interview-audio: {:.1} seconds of sound were left out, too much came at once", timeline.lost());

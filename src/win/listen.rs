@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 
 use crate::capture::kept::{AGAIN, How, Kept, LOOK, Patience, failed};
-use crate::capture::{Caught, Layout, Missing, Packet, RATES, Wanted, decode};
+use crate::capture::{Caught, Layout, Missing, Nothing, Packet, RATES, Wanted, decode};
 use crate::{Access, Result, Why};
 
 #[cfg(test)]
@@ -621,7 +621,7 @@ fn listen_for<C: Computer>(computer: Arc<C>, awake: Arc<Awake>, wanted: Wanted, 
         }
     }
     if missing.len() == all {
-        bail!("nothing to listen to: {}", missing.iter().map(|m| format!("{:?}", m.1)).collect::<Vec<_>>().join(", "));
+        return Err(Nothing(missing).into());
     }
     Ok((Box::new(capture), missing))
 }
