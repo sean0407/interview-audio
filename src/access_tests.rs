@@ -1,25 +1,10 @@
 //! What can be looked at without asking anyone. `ask` is never called in a test:
-//! it would open a window on the computer of whoever runs it.
+//! it would open a window on the computer of whoever runs it. How long a look
+//! takes is in `tests/access.rs`: the ones here wait for each other.
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
 
-use crate::{Access, Device, access, microphones};
-
-#[test]
-fn access_is_told_at_once_and_stays() {
-    for device in [Device::Microphone, Device::SystemSound] {
-        let t = Instant::now();
-        let first = access(device);
-        assert!((0..5).all(|_| access(device) == first), "{device:?}: looking changed it");
-        // Whoever asks the person has to wait for them.
-        assert!(t.elapsed() < Duration::from_secs(2), "{device:?}: {:?}", t.elapsed());
-        if cfg!(windows) && device == Device::SystemSound {
-            assert_eq!(first, Access::Granted, "Windows has no permission for it");
-        }
-    }
-    assert_ne!(access(Device::SystemSound), Access::NotAsked, "a Mac can't tell, Windows never asks");
-}
+use crate::{Device, access, microphones};
 
 /// Threads come and go; what one looked at mustn't be needed by the next.
 #[test]

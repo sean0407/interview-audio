@@ -107,6 +107,11 @@ pub enum Access {
 }
 
 /// Whether this app may listen to it. Only looks: never asks the person.
+///
+/// On Windows don't call it on the thread of the windows, least of all the first
+/// time: Windows asks a service of its own, for which Microsoft names no time
+/// limit. Mostly it takes a few milliseconds, about 60 if the person wasn't asked
+/// yet, and calls at the same time wait for each other.
 pub fn access(device: Device) -> Access {
     #[cfg(target_os = "macos")]
     return mac::access(device);
@@ -123,8 +128,9 @@ pub fn access(device: Device) -> Access {
 /// they pressed a button for it.
 ///
 /// On Windows call it on the thread of the windows (Microsoft's rule for
-/// `RequestAccessAsync`). It never waits there, but returns at once, mostly
-/// `NotAsked`: look with [`access`] later, once or twice a second.
+/// `RequestAccessAsync`). It doesn't wait for the person, but returns mostly
+/// `NotAsked`: look with [`access`] later, once or twice a second. It looks
+/// itself first, so call [`access`] on another thread before.
 ///
 /// On a Mac don't call it on that thread, as it waits for the answer, 60
 /// seconds at most. For the Mac's sound macOS doesn't

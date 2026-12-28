@@ -88,7 +88,7 @@ pub fn ask(device: Device) -> Access;                // 會跳出系統視窗，
 pub struct Microphone { pub id: String, pub name: String, pub is_default: bool }
 pub fn microphones() -> Vec<Microphone>;             // 不需要權限，也不開啟收音
 ```
-  Windows 收電腦聲音不需權限，`access(SystemSound)` 回 `Granted`。`ask` 在 Windows 要由介面（UI）執行緒呼叫（微軟規定），只叫出詢問就馬上返回，不等答案，之後用 `access` 每秒看一兩次；在 Mac 則相反，會等答案，不可在介面執行緒呼叫。Windows 若說程式「沒有宣告」麥克風，等於不知道，`access` 回 `Granted`，真的能不能用由開始收音時決定。Windows 沒有 `engine::apple`；其他都能編譯。
+  Windows 收電腦聲音不需權限，`access(SystemSound)` 回 `Granted`。`ask` 在 Windows 要由介面（UI）執行緒呼叫（微軟規定），只叫出詢問就馬上返回，不等答案，之後用 `access` 每秒看一兩次（在 Windows 不要在介面執行緒查，第一次尤其不可，見 `docs/windows-capture.md`）；在 Mac 則相反，會等答案，不可在介面執行緒呼叫。Windows 若說程式「沒有宣告」麥克風，等於不知道，`access` 回 `Granted`，真的能不能用由開始收音時決定。Windows 沒有 `engine::apple`；其他都能編譯。
 
 ## 範圍
 `src/lib.rs`、`src/fake.rs`、`tests/contract.rs`、設定檔只由總控改；其餘屬於 `audio`。
