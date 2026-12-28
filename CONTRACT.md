@@ -28,13 +28,29 @@ pub enum Why { NoPermission, NoDevice, NoModel, Failed(String) }
 pub enum Input {
     Call { mic: Option<String> },                 // 系統聲音＝Theirs，麥克風＝Mine；過濾喇叭回音
     Room { mic: Option<String> },                 // 一支麥克風＝Room
+    Sides { theirs: Source, mic: Mic },           // 兩路各自指定；theirs＝Theirs，麥克風＝Mine；過濾喇叭回音
     Samples { theirs: Vec<f32>, mine: Vec<f32>, realtime: bool }, // 測試用，48 kHz 單聲道
+}
+pub enum Mic { Off, Default, Id(String) }         // Call、Room 的 None 是「電腦預設的麥克風」，不是不開
+pub enum Source { Computer, Fed(Fed) }            // 電腦播放的聲音；由 App 即時餵
+pub struct Level { pub speaker: Speaker, pub span: Span, pub peak: f32 } // 最多 20 毫秒裡最大的樣本，0 到 1
+
+pub fn fed() -> (Feeder, Fed);                    // App 拿 Feeder，Fed 交給 Source::Fed
+pub const AHEAD: f64 = 2.0;                       // 最多先餵幾秒
+pub const LATE: f64 = 0.2;                        // 晚到這麼多秒以內，仍緊接上一段
+pub enum Refused { TooFast, Over }                // 那一段完全沒收
+impl Feeder {
+    pub fn push(&self, samples: &[f32]) -> Result<(), Refused>; // 48 kHz 單聲道；不等待
+    pub fn finish(self);                          // 不再有聲音；丟棄 Feeder 也一樣
 }
 pub struct Session { /* … */ }
 impl Session {
     pub fn start(input: Input, lang: Lang, engine: Arc<dyn Engine>) -> Result<Session>;
     pub fn events(&self) -> &Receiver<Event>;
     pub fn set_lang(&self, lang: Lang);           // 新語言追上了才交接；最後 10 秒內的話用新語言重聽；失敗就照舊
+    pub fn set_lang_from_now(&self, lang: Lang);  // 同上，但不重聽、不收回任何舊句子
+    pub fn levels(&self) -> Vec<Level>;           // 上次呼叫之後的音量；不等待
+    pub fn now(&self) -> f64;                     // 從 start() 起算的秒數，和文字、音量同一個時間軸
     pub fn stop(self) -> Vec<Event>;              // 交出剩下的事件，含 Stopped
 }
 pub trait Engine: Send + Sync {
@@ -70,12 +86,31 @@ pub enum Heard { Downloading, Ready, Partial(String, Span), Final(String, Span),
 - 開不起來：一路失敗送 `Lost`，另一路繼續；兩路都失敗，`start` 回 `Err`。`start` 至少有一路開成功才回 `Ok`，最多等 10 秒，兩路都還沒開好也回 `Err`。`start` 途中裝置就不見的那一路算不能用：另一路能用就照常開始，那一路先送最後的話再送 `Lost`；全部都不能用才回 `Err`。
 - 事件沒人收時最多留 10,000 個；還在佇列裡的先丟最舊的 `Partial`，再來才是其他（已經交到接收端的約 64 個不算）。`Lost` 與 `Stopped` 不丟；沒人收的 `Lang`、`LangFailed` 要等 `Partial` 與 `Final` 都丟完才丟最舊的。
 - `Result` 是 `anyhow::Result`。
+- `Event` 不加新的種類、`Call` 與 `Room` 不加欄位：已有 App 的 `match` 沒有其他分支，加了就編譯不過。新功能都用新的寫法，舊寫法的行為不變。
+- 只聽對方（`Mic::Off`）：不開、不查、不列出任何麥克風，只需要 `Device::SystemSound` 的權限；沒有這個權限時 `start` 回 `Err` 並說明原因，不可改開麥克風。只開一個辨識，不送任何 `Mine` 的事件（包括 `Lost`、`Lang`），聲音也不必等另一路。
+- 即時音量：
+  - App 靠它判斷對方講完（安靜 0.3 秒就先問，每 50 毫秒看一次），所以每段最多 20 毫秒，裝置交出聲音到 `levels()` 拿得到，中位數 50 毫秒以內。拿到封包就算，不等另一路（那最多要等 0.5 秒）、不等辨識，`Ready` 之前也有。
+  - 每一路依時間先後、不重疊；只有哪一路、時間和一個數字，不含樣本。大小是裝置原本的：麥克風裡的喇叭回音也算在內（在靜音之前量），不是數字的樣本當 0，超過 1 當 1。
+  - 有些裝置安靜時不交聲音，那時沒有 `Level`。App 用 `now()` 減去最後一段大聲的 `span.end` 得出安靜多久，不可只靠收到小聲的 `Level`。
+  - 沒人拿時每一路留最近 10 秒，兩路不互相擠掉；不影響事件，也不放進事件佇列。
+  - 每一種 `Input` 都有；`Samples` 的 `now()` 是已播放的秒數。
+- 由 App 即時餵對方的聲音（`Source::Fed`）：
+  - 不收電腦的聲音，也不需要 `SystemSound` 權限；麥克風照 `mic` 用真的。`Mic::Off` 時不開任何裝置。回音過濾、文字、換語言都和 `Call` 一樣。
+  - 時間：一段從上一段的結尾開始；上一段的結尾已過去超過 `LATE` 時，從現在開始，中間是靜音。`start` 之前就可以餵，從 0 秒開始。時間還沒到的不會先被聽到，也沒有 `Level`，否則文字會早於 App 播出的聲音。樣本原樣交給辨識。
+  - 餵太快：還沒到時間的加上這一段超過 `AHEAD` 秒，回 `TooFast`，整段不收、已收的不受影響，等一下可以再餵同一段。單獨一段就超過 `AHEAD` 的永遠不收，要切小。收下的不會丟。
+  - 餵太慢或中斷：當作安靜，不是錯誤，不送 `Lost`；再餵就繼續。麥克風那一路照走。
+  - 結束（`finish` 或丟棄 `Feeder`）：已收的照時間聽完，之後立刻是靜音，讓最後一句定稿；不送 `Lost`，整場繼續到 `stop`。
+  - 停止、丟棄 `Session`、`start` 失敗或 `Fed` 沒用就丟掉之後，`push` 回 `Over`；停止時還沒到時間的不聽。
+  - 麥克風不能用、中途不見或收音自己結束，只有 `Mine` 送 `Lost`，餵的那一路繼續；反過來也一樣。
+- `set_lang_from_now`：新語言載入時舊語言照聽；新語言 `Ready` 後，先拿到舊語言最後的話並全部留下（還沒定稿的直接定稿），再送 `Lang`，`from` 是現在。新語言只聽那之後的聲音，中間收到的聲音不可漏。失敗照舊，送 `LangFailed`。`set_lang` 不變。
+- 辨識程式當掉後不自動重開，那一路 `Lost`。要做得先定重試次數、重聽範圍、怎麼不重複，以及停止時怎麼算聽完；列為之後。
+- 上面這些在 Windows 用同一套介面與同一層收音，沒有做不到的；真的在 Windows 上收音還沒驗證。沒有收音層的平台，`start` 回 `Err` 說明不支援。
 - `engine::apple()`：Mac 的系統辨識（隨附的 Swift 小程式）。`engine::fake(劇本)`：測試替身。之後的 `engine::local()`：Windows。三者通過同一套 `tests/contract.rs`。
 - Mac 特有的 API 只能出現在 `src/mac/`，其餘要能在 Windows 編譯；雲端測試同時在 Mac 與 Windows 編譯。
 
 ## 收音與 Mac 辨識
 - 收音層 `src/capture.rs` 不碰作業系統：依時間戳排到共用時間軸、補靜音、轉成 48 kHz、校正兩支裝置的時鐘漂移（兩小時內差距小於 0.1 秒）。遲到超過 0.5 秒就當靜音，每一路最多留 10 秒。系統聲音不是 48 kHz 也要能轉。
-- `Session` 的收音要留一個能注入假來源的內部入口，`Call` 與 `Room` 從收音到 `Event` 的整段接線用它測；一路 `Lost`、換裝置、停止時收音 2 秒內結束都要測到。
+- `Session` 的收音要留一個能注入假來源的內部入口，`Call` 與 `Room` 從收音到 `Event` 的整段接線用它測（`Sides`、音量、餵聲音在 `src/session/wiring_tests/sides.rs`）；一路 `Lost`、換裝置、停止時收音 2 秒內結束都要測到。
 - `engine::apple()` 用另外的小程式 `interview-transcriber`（Swift，`build.rs` 在 macOS 編譯，放在執行檔旁邊；App 打包時要放進去並簽章）。輸入關閉時一定要自己結束，沒收過聲音也一樣，主程式當掉也不能殘留。沒有模型要回 `NoModel`，和其他失敗分開。
 - `engine::apple()` 的文字要和 OpenWhy 上場版逐字相同（只正規化空白），包括它固定改的簡繁用字。用經歷卡、職缺修正術語不屬於這裡，由各 App 對 `Partial`、`Final` 的文字處理，`Engine::open` 不變。
 - 已知限制：系統聲音中斷後重試的期間（最長 5 分鐘）沒有任何事件。鎖屏時 macOS 若回「沒有權限」會直接 `Lost`，尚未在真裝置確認。

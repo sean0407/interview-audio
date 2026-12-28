@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 
 use crate::capture::{self, Caught, Devices, FRAME, Out, RATE, Timeline, Wanted};
-use crate::{Engine, Event, Input, Lang, Result, Span, Speaker, Why};
+use crate::{Engine, Event, Input, Lang, Level, Result, Span, Speaker, Why};
 use echo::Theirs;
 use gate::{EARLY, Gate};
 use lane::Lane;
@@ -113,6 +113,7 @@ impl Session {
         let (speakers, wanted) = match input {
             Input::Call { mic } => (vec![Speaker::Theirs, Speaker::Mine], Wanted { system: Some(0), mic: Some((1, mic)) }),
             Input::Room { mic } => (vec![Speaker::Room], Wanted { system: None, mic: Some((0, mic)) }),
+            Input::Sides { .. } => bail!("each side by itself: not built yet"),
             Input::Samples { .. } => bail!("samples come from no device"),
         };
         // By itself, as it may take long; if it comes too late, it is dropped.
@@ -213,9 +214,23 @@ impl Session {
         &self.events
     }
 
+    pub(crate) fn levels(&self) -> Vec<Level> {
+        // Not built yet.
+        vec![]
+    }
+
+    pub(crate) fn now(&self) -> f64 {
+        // Not built yet.
+        0.0
+    }
+
     pub(crate) fn set_lang(&self, lang: Lang) {
         let mut want = lock(&self.shared.want);
         *want = (want.0 + 1, lang);
+    }
+
+    pub(crate) fn set_lang_from_now(&self, _lang: Lang) {
+        // Not built yet.
     }
 
     pub(crate) fn stop(self) -> Vec<Event> {

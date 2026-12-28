@@ -7,6 +7,9 @@ use crate::capture::{Missing, Packet};
 use crate::engine::{Fake, Line, Model, Script, What, fake, voice};
 use crate::{Heard, Hearing};
 
+/// What OpenWhy needs: one side alone, how loud it is, sound of its own.
+mod sides;
+
 /// As long as the computer has been on.
 const UP: f64 = 54321.0;
 const CALL: Input = Input::Call { mic: None };

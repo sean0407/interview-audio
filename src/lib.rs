@@ -4,6 +4,7 @@
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // Only these have devices.
 mod capture;
 mod fake;
+mod fed;
 #[cfg(all(windows, feature = "local"))]
 mod local;
 #[cfg(target_os = "macos")]
@@ -23,6 +24,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 pub use anyhow::Result;
+pub use fed::{AHEAD, Fed, Feeder, LATE, Refused, fed};
 
 /// The engines that turn sound into text.
 pub mod engine {
@@ -165,10 +167,44 @@ pub fn microphones() -> Vec<Microphone> {
     vec![]
 }
 
+/// Which microphone, if any. (In the other kinds of [`Input`] `None` is the
+/// computer's own choice, not none.)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mic {
+    Off,
+    /// The computer's own choice.
+    Default,
+    /// [`Microphone::id`].
+    Id(String),
+}
+
+/// Where the sound of `Theirs` is from.
+pub enum Source {
+    /// What the computer plays.
+    Computer,
+    /// The app hands it over, live. The computer's sound isn't listened to.
+    Fed(Fed),
+}
+
+/// How loud a moment of one side was; nothing of what was said.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Level {
+    pub speaker: Speaker,
+    /// On the timeline of the text, 20 ms at most.
+    pub span: Span,
+    /// The largest sample, 0 to 1, as the device has it: with the loudspeakers'
+    /// echo in the microphone.
+    pub peak: f32,
+}
+
 pub enum Input {
     /// The computer's sound is `Theirs`, the microphone `Mine`; the echo of the
     /// loudspeakers is left out.
     Call { mic: Option<String> },
+    /// Each side by itself, named: `theirs` is `Theirs`, the microphone `Mine`.
+    /// With [`Mic::Off`] there is only `Theirs`: no microphone is opened, looked
+    /// at or needs a permission, and nothing is ever said of `Mine`.
+    Sides { theirs: Source, mic: Mic },
     /// One microphone, `Room`.
     Room { mic: Option<String> },
     /// For tests: 48 kHz mono, sample `i` of either side is at `i / 48000`
@@ -191,11 +227,34 @@ impl Session {
         self.inner.events()
     }
 
+    /// How loud both sides were since the last call, each in order of time. Doesn't
+    /// wait. A side's sound is here within 50 ms of coming from its device,
+    /// whatever the other side or the transcriber does, and before `Ready` too;
+    /// where a device gives nothing there is no level. Of what nobody takes, the
+    /// last 10 seconds are kept.
+    pub fn levels(&self) -> Vec<Level> {
+        self.inner.levels()
+    }
+
+    /// Seconds since `start()`, on the timeline of text and levels: how long they
+    /// have been quiet is this less the end of their last loud [`Level`]. With
+    /// `Samples` it is how much was played.
+    pub fn now(&self) -> f64 {
+        self.inner.now()
+    }
+
     /// The new language takes over once it has caught up; what was said in the
     /// last 10 seconds is heard again in it, and until then the old one goes
     /// on. If it fails, the old one goes on.
     pub fn set_lang(&self, lang: Lang) {
         self.inner.set_lang(lang)
+    }
+
+    /// Like `set_lang`, but every sentence of the old language stays, and nothing
+    /// is heard again: once the new one is ready, the old one says its last words,
+    /// and the new one hears what comes after that.
+    pub fn set_lang_from_now(&self, lang: Lang) {
+        self.inner.set_lang_from_now(lang)
     }
 
     /// The events that are left, with `Stopped`. Sound capture ends within 2
