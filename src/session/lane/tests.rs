@@ -822,13 +822,28 @@ fn says(side: &mut Side, settled: bool, text: &str, start: f64, end: f64) {
 /// English is asked for, open and ready; until it has all of the sound, whether
 /// or not it took over. Where it began, by the samples it got.
 fn hears_again(side: &mut Side) -> usize {
+    let before = lock(&side.world).got.len();
+    asks(side, EnUs, false);
+    let began = gets_ready(side);
+    assert_eq!(lock(&side.world).got.len(), before + 1);
+    began
+}
+
+/// As `set_lang` does it, or `set_lang_from_now`.
+fn asks(side: &mut Side, lang: Lang, from_now: bool) {
+    let mut want = lock(&side.lane.shared.want);
+    *want = (want.0 + 1, lang);
+    if from_now {
+        side.lane.shared.live.from_now(want.0);
+    }
+}
+
+/// The rest of that: English, which was asked for, opens if it hasn't, and is
+/// ready.
+fn gets_ready(side: &mut Side) -> usize {
     let mut w = lock(&side.world);
     (w.gates[EnUs as usize], w.ready[EnUs as usize]) = (Gate::Opens, true);
-    let before = w.got.len();
     drop(w);
-    let mut want = lock(&side.lane.shared.want);
-    *want = (want.0 + 1, EnUs);
-    drop(want);
     let t = Instant::now();
     let fed = |side: &Side| match &side.lane.next {
         Some(Coming { stage: Stage::CatchingUp(ear, _), .. }) => ear.fed,
@@ -840,8 +855,8 @@ fn hears_again(side: &mut Side) -> usize {
         side.lane.turn().unwrap();
     }
     let w = lock(&side.world);
-    assert_eq!(w.got.len(), before + 1);
-    side.lane.recent.total - w.got[before].pushes.iter().map(|p| p.1).sum::<usize>()
+    let got = w.got.iter().rfind(|g| g.lang == EnUs).unwrap();
+    side.lane.recent.total - got.pushes.iter().map(|p| p.1).sum::<usize>()
 }
 
 /// English, which has all of the sound since `began`, writes that down.
@@ -965,6 +980,155 @@ fn a_sentence_that_gets_long_only_meanwhile_is_heard_again_whole() {
         assert_eq!(finals, if before { vec!["前一句", "a long one"] } else { vec!["a long one"] }, "settled: {settled}: {got:?}");
         assert!((from.unwrap() - 6.0).abs() < 1e-6, "settled: {settled}: {got:?}");
     }
+}
+
+/// Chinese has settled a sentence, up to 5.4 seconds, that has to stay.
+fn after_another() -> Side {
+    let mut side = long_sentence(2.0, 5.4);
+    says(&mut side, true, "前一句", 2.0, 5.4);
+    side
+}
+
+/// English says one sentence from `start` to `end` and takes over: that is all
+/// there is of it, from there on, after what `stays`. It changed only once.
+#[track_caller]
+fn comes_whole(mut side: Side, began: usize, (start, end): (f64, f64), stays: &[&str], what: &str) {
+    assert_eq!(side.lane.lang, ZhTw, "{what}: it took over without a word");
+    english(&mut side, began, &[(true, "a long one", start, end)]);
+    assert_eq!(side.lane.lang, EnUs, "{what}");
+    let got = side.close();
+    let (finals, from) = stands(&got);
+    assert_eq!(finals, [stays, &["a long one"]].concat(), "{what}: {got:?}");
+    assert!((from.unwrap() - start).abs() < 1e-6, "{what}: {got:?}");
+    assert_eq!(got.iter().filter(|e| matches!(e, Event::Lang { .. })).count(), 1, "{what}: {got:?}");
+}
+
+/// It was open for 5 seconds when English was asked for, and over, or not, long
+/// before English was ready: 11 seconds after it began.
+#[test]
+fn a_sentence_that_was_open_when_asked_is_heard_whole_however_slowly_the_model_loads() {
+    for opens in [Gate::Shut, Gate::Opens] {
+        for settled in [true, false] {
+            let what = format!("{opens:?}, settled: {settled}");
+            let mut side = after_another();
+            talks(&mut side, 6.0, 11.0);
+            lock(&side.world).gates[EnUs as usize] = opens;
+            asks(&mut side, EnUs, false);
+            talks(&mut side, 6.0, 14.0);
+            let end = if settled {
+                says(&mut side, true, "整句", 6.0, 13.9);
+                talks(&mut side, f64::INFINITY, 17.0);
+                13.9
+            } else {
+                talks(&mut side, 6.0, 17.0);
+                16.9
+            };
+            let began = gets_ready(&mut side);
+            assert!((5 * SECOND - PIECE..=6 * SECOND).contains(&began), "{what}: heard again from {}", began as f64 / RATE);
+            comes_whole(side, began, (6.0, end), &["前一句"], &what);
+        }
+    }
+}
+
+/// The same wish once more, after the sentence is over, changes nothing: while
+/// English hears it again, or while its model still loads.
+#[test]
+fn asking_twice_for_a_language_is_like_asking_once() {
+    for ready in [true, false] {
+        for opens in [Gate::Shut, Gate::Opens] {
+            let what = format!("ready: {ready}, {opens:?}");
+            let mut side = long_sentence(2.0, 14.0);
+            let mut began = 0;
+            if ready {
+                began = hears_again(&mut side);
+            } else {
+                lock(&side.world).gates[EnUs as usize] = opens;
+                asks(&mut side, EnUs, false);
+            }
+            talks(&mut side, 2.0, 15.0);
+            says(&mut side, true, "整句", 2.0, 14.9);
+            talks(&mut side, f64::INFINITY, 16.0);
+            asks(&mut side, EnUs, false);
+            talks(&mut side, f64::INFINITY, 17.0);
+            if !ready {
+                began = gets_ready(&mut side);
+            }
+            assert!(began <= 2 * SECOND, "{what}: heard again from {}", began as f64 / RATE);
+            assert_eq!(lock(&side.world).got.iter().filter(|g| g.lang == EnUs).count(), 1, "{what}: opened again");
+            comes_whole(side, began, (2.0, 14.9), &[], &what);
+        }
+    }
+}
+
+/// But another wish is another one. From now on: nothing is heard again, whether
+/// or not English had begun to. The sentence is over by then, or not.
+#[test]
+fn from_now_on_in_a_long_sentence_replaces_a_wish_to_hear_it_again() {
+    for ready in [true, false] {
+        for settled in [true, false] {
+            let what = format!("ready: {ready}, settled: {settled}");
+            let mut side = long_sentence(2.0, 14.0);
+            if ready {
+                hears_again(&mut side);
+            } else {
+                asks(&mut side, EnUs, false);
+            }
+            talks(&mut side, 2.0, 15.0);
+            if settled {
+                says(&mut side, true, "長句", 2.0, 14.9);
+            }
+            let now = side.pieces;
+            asks(&mut side, EnUs, true);
+            gets_ready(&mut side);
+            // `gets_ready` may still have seen the one before.
+            let t = Instant::now();
+            while side.lane.lang != EnUs {
+                assert!(t.elapsed() < FOREVER, "{what}");
+                side.lane.turn().unwrap();
+            }
+            side.give(5);
+            side.lane.turn().unwrap();
+            assert_eq!(lock(&side.world).got.last().unwrap().pieces, now..now + 5, "{what}");
+            let got = side.close();
+            let (finals, from) = stands(&got);
+            assert_eq!(finals, ["長句"], "{what}: {got:?}");
+            assert!((from.unwrap() - 15.0).abs() < 1e-6, "{what}: {got:?}");
+        }
+    }
+}
+
+/// Back to Chinese, and to English again only after the sentence was over: it was
+/// settled when that was asked for, so it stays as it is.
+#[test]
+fn a_long_sentence_that_was_over_when_asked_again_after_going_back_stays() {
+    let mut side = long_sentence(2.0, 14.0);
+    hears_again(&mut side);
+    talks(&mut side, 2.0, 15.0);
+    says(&mut side, true, "整句", 2.0, 14.9);
+    asks(&mut side, ZhTw, false);
+    talks(&mut side, f64::INFINITY, 16.0);
+    talks(&mut side, 16.2, 17.0);
+    let began = hears_again(&mut side);
+    assert_eq!(began, (13.9 * RATE).round() as usize);
+    english(&mut side, began, &[(true, "the end", 13.9, 14.9), (true, "the next", 16.2, 16.9)]);
+    let got = side.close();
+    let (finals, from) = stands(&got);
+    assert_eq!(finals, ["整句", "the next"], "{got:?}");
+    assert!((from.unwrap() - 14.9).abs() < 1e-6, "{got:?}");
+}
+
+/// Nobody spoke when English was asked for; the sentence began before it was
+/// ready, and 14 seconds before it had caught up.
+#[test]
+fn a_sentence_that_began_while_the_model_loads_is_heard_whole() {
+    let mut side = after_another();
+    talks(&mut side, f64::INFINITY, 11.0);
+    asks(&mut side, EnUs, false);
+    talks(&mut side, f64::INFINITY, 12.0);
+    talks(&mut side, 12.0, 14.0);
+    let began = gets_ready(&mut side);
+    talks(&mut side, 12.0, 26.0);
+    comes_whole(side, began, (12.0, 25.9), &["前一句"], "began at 12");
 }
 
 /// It was not too long when English began to hear it again, but is when English

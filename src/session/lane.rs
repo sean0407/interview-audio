@@ -242,8 +242,9 @@ pub(super) struct Lane {
     said: VecDeque<Span>,
     partial: Option<Words>,
     floor: f64,
-    /// The long sentence that wasn't settled when another language was asked for,
-    /// or the one that `next` hears whole, as it was then.
+    /// The sentence that wasn't settled when `target` was first asked for, or the
+    /// one that `next` hears whole, as it was then. If the engine broke, only a
+    /// long one: nobody settles a short one any more, and its words stay.
     open: Option<Span>,
     /// The microphone's words that may be an echo, and until when they wait.
     held: VecDeque<(Instant, Words)>,
@@ -416,8 +417,7 @@ impl Lane {
     fn breaks(&mut self, why: Why) {
         // The next one hears all that is kept: not a long sentence just settled.
         self.forget();
-        // Nobody settles a short one any more: its words stay as they are.
-        self.open = self.open.filter(|s| s.start < self.secs() - AGAIN);
+        self.open = self.whole(0.0).or(self.unsettled()).filter(|s| s.start < self.secs() - AGAIN);
         self.now = None;
         lock(&self.cut.sound).why = Some(self.broken.get_or_insert(why).clone());
     }
@@ -539,10 +539,16 @@ impl Lane {
         drop(want);
         let new = asked != self.asked;
         if new {
+            if from_now || lang == self.lang {
+                self.open = None;
+            } else if self.now.is_some() {
+                // Asked for once more, it is still the one from the first time.
+                self.open = self.open.filter(|_| lang == self.target);
+                self.open = self.whole(0.0).or(self.unsettled());
+            }
             (self.asked, self.target, self.from_now) = (asked, lang, from_now);
             // One that hears the last seconds again would say them twice.
             self.next.take_if(|c| from_now && matches!(c.stage, Stage::CatchingUp(..)));
-            self.open = self.unsettled().filter(|s| !from_now && lang != self.lang && s.start < self.secs() - AGAIN);
         }
         if self.target == self.lang
             && let Some(why) = self.broken.take()
