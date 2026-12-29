@@ -244,8 +244,9 @@ impl Session {
     }
 
     /// The new language takes over once it has caught up; what was said in the
-    /// last 10 seconds is heard again in it, and until then the old one goes
-    /// on. If it fails, the old one goes on.
+    /// last 10 seconds is heard again in it, and a sentence that isn't settled
+    /// yet from its beginning, up to 30 seconds back. Until then the old one
+    /// goes on. If it fails, the old one goes on.
     pub fn set_lang(&self, lang: Lang) {
         self.inner.set_lang(lang)
     }

@@ -53,6 +53,8 @@ struct Got {
     /// It ended well: `finish` returned and nothing was wrong.
     through: bool,
     dies: bool,
+    /// The samples it got each time, and when.
+    pushes: Vec<(Instant, usize)>,
 }
 
 #[derive(Default)]
@@ -71,6 +73,8 @@ struct World {
     /// Whatever hangs goes on.
     done: bool,
     words_stay: bool,
+    /// What the next one of a language that is asked says, by language.
+    says: [Vec<Heard>; 2],
 }
 
 struct Made(Arc<Mutex<World>>);
@@ -102,7 +106,7 @@ impl Engine for Made {
             let mut w = lock(&self.0);
             match w.gates[lang as usize] {
                 Gate::Opens => {
-                    w.got.push(Got { lang, pieces: 0..0, through: false, dies: false });
+                    w.got.push(Got { lang, pieces: 0..0, through: false, dies: false, pushes: vec![] });
                     return Ok(Box::new(MadeEar { world: self.0.clone(), id: w.got.len() - 1, lang, told: false, said: 0 }));
                 }
                 Gate::Shut if !w.done => {}
@@ -132,6 +136,9 @@ impl MadeEar {
 impl Hearing for MadeEar {
     fn push(&mut self, samples: &[f32]) -> Result<()> {
         let mut w = lock(&self.world);
+        // As much as any engine has to take at once.
+        assert!(samples.len() <= 480_000, "{} samples at once", samples.len());
+        w.got[self.id].pushes.push((Instant::now(), samples.len()));
         let got = &mut w.got[self.id].pieces;
         let (first, last) = (samples[0] as usize, samples[samples.len() - 1] as usize);
         if got.start == got.end {
@@ -149,6 +156,7 @@ impl Hearing for MadeEar {
             return vec![Heard::Failed(Why::Failed("it died".into()))];
         }
         let mut heard = self.write();
+        heard.append(&mut lock(&self.world).says[self.lang as usize]);
         if ready && !std::mem::replace(&mut self.told, true) {
             heard.push(Heard::Ready);
         }
@@ -769,5 +777,339 @@ fn the_microphone_waits_for_what_the_loudspeakers_side_has_not_written_yet() {
                 assert_eq!(said, !echo || gone == 0.0, "{what}, {words_stay}");
             }
         }
+    }
+}
+
+// ---- a change in the middle of a long sentence ----
+
+/// Pieces, or samples, a second.
+const PIECES: usize = 50;
+const SECOND: usize = PIECES * PIECE;
+
+/// Chinese listened to `secs` seconds that came as they do, and writes a sentence
+/// down that began at `start` and that nothing settles.
+fn long_sentence(start: f64, secs: f64) -> Side {
+    let mut side = Side::new(Speaker::Theirs, World::default());
+    side.step(Step::Gate(ZhTw, Gate::Opens)).unwrap();
+    side.step(Step::Ready(ZhTw)).unwrap();
+    talks(&mut side, start, secs);
+    side
+}
+
+/// Until there are `secs` seconds of sound in all.
+fn talks(side: &mut Side, start: f64, secs: f64) {
+    while side.pieces < (secs * PIECES as f64).round() as usize {
+        side.give(1);
+        // Here it comes faster than an engine gets what was kept, so it has no
+        // rest: at the speed of talk it needs none.
+        side.lane.now.as_mut().unwrap().rests = Instant::now();
+        side.lane.turn().unwrap();
+        if side.pieces.is_multiple_of(PIECES / 2) {
+            says(side, false, "長句", start, side.lane.secs() - 0.1);
+        }
+    }
+    side.lane.turn().unwrap();
+}
+
+/// The one that is in use says this, if there was time for it.
+fn says(side: &mut Side, settled: bool, text: &str, start: f64, end: f64) {
+    if end > start {
+        let span = Span { start: start - side.lane.base, end: end - side.lane.base };
+        side.lane.hear(vec![if settled { Heard::Final(text.into(), span) } else { Heard::Partial(text.into(), span) }]);
+    }
+}
+
+/// English is asked for, open and ready; until it has all of the sound, whether
+/// or not it took over. Where it began, by the samples it got.
+fn hears_again(side: &mut Side) -> usize {
+    let mut w = lock(&side.world);
+    (w.gates[EnUs as usize], w.ready[EnUs as usize]) = (Gate::Opens, true);
+    let before = w.got.len();
+    drop(w);
+    let mut want = lock(&side.lane.shared.want);
+    *want = (want.0 + 1, EnUs);
+    drop(want);
+    let t = Instant::now();
+    let fed = |side: &Side| match &side.lane.next {
+        Some(Coming { stage: Stage::CatchingUp(ear, _), .. }) => ear.fed,
+        _ if side.lane.lang == EnUs => side.lane.now.as_ref().unwrap().fed,
+        _ => 0,
+    };
+    while fed(side) < side.lane.recent.total {
+        assert!(t.elapsed() < FOREVER);
+        side.lane.turn().unwrap();
+    }
+    let w = lock(&side.world);
+    assert_eq!(w.got.len(), before + 1);
+    side.lane.recent.total - w.got[before].pushes.iter().map(|p| p.1).sum::<usize>()
+}
+
+/// English, which has all of the sound since `began`, writes that down.
+fn english(side: &mut Side, began: usize, words: &[(bool, &str, f64, f64)]) {
+    let base = began as f64 / RATE;
+    lock(&side.world).says[EnUs as usize] = words
+        .iter()
+        .map(|(settled, text, start, end)| {
+            let span = Span { start: start - base, end: end - base };
+            if *settled { Heard::Final(text.to_string(), span) } else { Heard::Partial(text.to_string(), span) }
+        })
+        .collect();
+    side.lane.turn().unwrap();
+}
+
+/// What the caller has of it: the finals that stand, and from where the last
+/// change was.
+fn stands(got: &[Event]) -> (Vec<&str>, Option<f64>) {
+    let (mut finals, mut last) = (vec![], None);
+    for e in got {
+        match e {
+            Event::Final { text, span, .. } => finals.push((text.as_str(), span.start)),
+            Event::Lang { from, .. } => {
+                finals.retain(|f| f.1 < *from);
+                last = Some(*from);
+            }
+            _ => {}
+        }
+    }
+    (finals.into_iter().map(|f| f.0).collect(), last)
+}
+
+/// Down to the sample: 10 seconds and not one more if no sentence is open, or one
+/// that began since; and after the end of one that can't be heard whole.
+#[test]
+fn a_new_language_gets_10_seconds_unless_a_long_sentence_is_open() {
+    for (start, secs) in [(11.0, 20.0), (10.5, 20.0), (f64::INFINITY, 20.0), (30.0, 40.0)] {
+        let mut side = long_sentence(start, secs);
+        let began = hears_again(&mut side);
+        assert_eq!(side.lane.recent.total - began, 10 * SECOND, "{start} of {secs}");
+    }
+    // Open for 34 seconds.
+    let mut side = long_sentence(1.0, 35.0);
+    let end = side.lane.last().unwrap().end;
+    let began = hears_again(&mut side);
+    assert!((began as f64 - (end - TAIL) * RATE).abs() <= 1.0, "from {began}, when it was written down up to {end}");
+    // Settled long ago, or just now.
+    for (secs, began) in [(35.0, 25.0), (22.0, 21.0)] {
+        let mut side = long_sentence(1.0, 21.9);
+        says(&mut side, true, "長句完", 1.0, 22.0 - 0.1);
+        let kept = side.lane.last().unwrap().end;
+        talks(&mut side, f64::INFINITY, secs);
+        let began = if began == 21.0 { kept - TAIL } else { began };
+        assert_eq!(hears_again(&mut side), (began * RATE).round() as usize, "{secs}");
+    }
+}
+
+/// From a second before the sentence, but not more than 30 seconds.
+#[test]
+fn a_new_language_gets_all_of_a_long_open_sentence() {
+    for (start, secs, from) in [(8.0, 20.0, 7.0), (2.0, 30.0, 1.0), (4.0, 33.5, 3.5)] {
+        let mut side = long_sentence(start, secs);
+        let began = hears_again(&mut side);
+        assert_eq!(side.lane.lang, ZhTw, "{start} of {secs}: it took over without a word");
+        // A piece is in time or it isn't.
+        let off = began as f64 - from * RATE;
+        assert!(off.abs() <= PIECE as f64, "{start} of {secs}: from {}", began as f64 / RATE);
+        let end = side.lane.secs() - 0.1;
+        english(&mut side, began, &[(false, "a long one", start, end)]);
+        assert_eq!(side.lane.lang, EnUs);
+        let (stay, at) = { let got = side.close(); let (f, at) = stands(&got); (f.len(), at.unwrap()) };
+        assert!(stay == 0 && (at - start).abs() < 1e-6, "{start} of {secs}: {stay} stay, from {at}");
+    }
+}
+
+/// The sentence that was open is over, and yet another one, before the new
+/// language gets there: it says them both.
+#[test]
+fn a_long_sentence_that_ends_meanwhile_is_still_heard_again() {
+    let mut side = long_sentence(2.0, 14.0);
+    let began = hears_again(&mut side);
+    assert_eq!(side.lane.lang, ZhTw, "it took over without a word");
+    talks(&mut side, 2.0, 15.0);
+    says(&mut side, true, "長句完", 2.0, 15.0);
+    talks(&mut side, 15.5, 18.0);
+    says(&mut side, true, "下一句", 15.5, 18.0);
+    side.lane.turn().unwrap();
+    assert_eq!(side.lane.lang, ZhTw);
+    english(&mut side, began, &[(true, "a long one", 2.0, 15.0), (true, "the next", 15.5, 17.9)]);
+    let got = side.close();
+    let (finals, from) = stands(&got);
+    assert_eq!(finals, ["a long one", "the next"], "{got:?}");
+    assert!((from.unwrap() - 2.0).abs() < 1e-6, "{got:?}");
+}
+
+/// It began 9 seconds before English was ready, so that the 10 seconds have its
+/// beginning, and 13 before English has caught up, whether or not it is over by
+/// then: it comes whole, and no more sound is needed for that.
+#[test]
+fn a_sentence_that_gets_long_only_meanwhile_is_heard_again_whole() {
+    for (before, settled) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut side = if before {
+            // 10 seconds back is in the middle of this one: it stays.
+            let mut side = long_sentence(2.0, 5.4);
+            says(&mut side, true, "前一句", 2.0, 5.4);
+            side
+        } else {
+            long_sentence(f64::INFINITY, 5.4)
+        };
+        talks(&mut side, 6.0, 15.0);
+        let began = hears_again(&mut side);
+        assert_eq!(began, 5 * SECOND, "not 10 seconds again");
+        talks(&mut side, 6.0, 19.0);
+        says(&mut side, settled, "長句", 6.0, 18.9);
+        side.lane.turn().unwrap();
+        assert_eq!(side.lane.lang, ZhTw, "it took over without a word");
+        english(&mut side, began, &[(true, "a long one", 6.0, 18.9)]);
+        assert_eq!(side.lane.lang, EnUs);
+        let got = side.close();
+        let (finals, from) = stands(&got);
+        assert_eq!(finals, if before { vec!["前一句", "a long one"] } else { vec!["a long one"] }, "settled: {settled}: {got:?}");
+        assert!((from.unwrap() - 6.0).abs() < 1e-6, "settled: {settled}: {got:?}");
+    }
+}
+
+/// It was not too long when English began to hear it again, but is when English
+/// has caught up: the old words stay, and the new ones go on after them.
+#[test]
+fn a_sentence_that_gets_too_long_meanwhile_keeps_its_old_words() {
+    let mut side = long_sentence(1.0, 29.0);
+    let began = hears_again(&mut side);
+    talks(&mut side, 1.0, 33.0);
+    says(&mut side, false, "長句", 1.0, 33.0);
+    talks(&mut side, f64::INFINITY, 34.0);
+    // It gets all that has come.
+    let t = Instant::now();
+    while lock(&side.world).got.last().unwrap().pieces.end < side.pieces {
+        assert!(t.elapsed() < FOREVER);
+        side.lane.turn().unwrap();
+    }
+    english(&mut side, began, &[(true, "a long one", 1.0, 33.0), (true, "the next", 33.2, 34.0)]);
+    let now = side.lane.secs();
+    let got = side.close();
+    let (finals, from) = stands(&got);
+    assert!(finals.contains(&"長句") && finals.last() == Some(&"the next"), "{got:?}");
+    assert!(from.unwrap() >= now - 30.0, "{got:?}");
+}
+
+/// Samples that are kept, and room for how many.
+fn kept(side: &Side) -> (usize, usize) {
+    (side.lane.recent.samples.len(), side.lane.recent.samples.capacity())
+}
+
+/// 30 seconds at most, however long the sentence, in room for twice that: it
+/// doubles. When it is over only 10 again, and the room is given back.
+#[test]
+fn sound_is_kept_only_as_long_as_an_open_sentence_needs_it() {
+    let mut side = long_sentence(2.0, 25.0);
+    assert!(kept(&side).0 >= 23 * SECOND, "its beginning is gone: {} seconds kept", kept(&side).0 / SECOND);
+    let mut most = (0, 0);
+    for to in 126..=225 {
+        talks(&mut side, 2.0, to as f64 / 5.0);
+        let (samples, room) = kept(&side);
+        most = (most.0.max(samples), most.1.max(room));
+    }
+    // What came with the last turn, or its engine hasn't got yet.
+    assert!(most.0 <= 31 * SECOND && most.1 <= 62 * SECOND, "{most:?} samples");
+    says(&mut side, true, "長句完", 2.0, 45.0);
+    talks(&mut side, f64::INFINITY, 45.5);
+    let (samples, room) = kept(&side);
+    assert!(samples <= 11 * SECOND && room <= 22 * SECOND, "{samples} samples in room for {room}");
+}
+
+/// Without a long sentence it is 10 seconds all the time, also after a change.
+#[test]
+fn only_10_seconds_are_kept_between_short_sentences() {
+    let mut side = long_sentence(f64::INFINITY, 1.0);
+    let mut most = (0, 0);
+    for i in 0..12 {
+        let start = i as f64 * 3.0;
+        talks(&mut side, start + 0.5, start + 2.8);
+        says(&mut side, true, "短句", start + 0.5, start + 2.7);
+        talks(&mut side, f64::INFINITY, start + 3.0);
+        let (samples, room) = kept(&side);
+        most = (most.0.max(samples), most.1.max(room));
+    }
+    assert!(most.0 <= 11 * SECOND && most.1 <= 22 * SECOND, "{most:?} samples");
+}
+
+/// 9 seconds of sound come while the last words of the old one are waited for:
+/// more than can queue up. A long sentence that is kept is no reason to leave
+/// them there.
+#[test]
+fn sound_is_taken_while_last_words_are_waited_for_in_a_long_sentence() {
+    const COMES: usize = 9 * PIECES;
+    let mut side = long_sentence(1.0, 27.0);
+    {
+        let mut w = lock(&side.world);
+        (w.gates[EnUs as usize], w.ready[EnUs as usize], w.zh) = (Gate::Opens, true, Some(Finish::Hangs));
+        side.lane.shared.live.from_now(1);
+        *lock(&side.lane.shared.want) = (1, EnUs);
+    }
+    let (to, world, shared, first) = (side.sink.to.clone().unwrap(), side.world.clone(), side.lane.shared.clone(), side.pieces);
+    let comes = std::thread::spawn(move || {
+        let t = Instant::now();
+        while !lock(&shared.theirs).settles && t.elapsed() < FOREVER {
+            sleep(Duration::from_millis(1));
+        }
+        // It would wait no longer than 4.5 seconds.
+        let t = Instant::now();
+        let mut sent = 0;
+        while sent < COMES && t.elapsed() < Duration::from_secs(4) {
+            match to.try_send(vec![(first + sent) as f32; PIECE]) {
+                Ok(()) => sent += 1,
+                Err(_) => sleep(Duration::from_millis(2)),
+            }
+        }
+        lock(&world).zh = None;
+        sent
+    });
+    let t = Instant::now();
+    while side.lane.lang != EnUs {
+        assert!(t.elapsed() < FOREVER);
+        side.lane.turn().unwrap();
+    }
+    assert_eq!(comes.join().unwrap(), COMES, "it stopped taking sound");
+    side.pieces += COMES;
+    let t = Instant::now();
+    while lock(&side.world).got.last().unwrap().pieces.end < side.pieces {
+        assert!(t.elapsed() < FOREVER);
+        side.lane.turn().unwrap();
+    }
+    assert_eq!(lock(&side.world).got.last().unwrap().pieces.start, first, "it heard something again, or not all");
+    assert_eq!(stands(&side.close()).0, ["長句"]);
+}
+
+/// How much is heard again, what is kept of the sound, and how long it takes:
+/// printed with `--nocapture`. An engine that needs no time itself.
+#[test]
+fn what_a_change_in_a_sentence_costs() {
+    for (open, again) in [(9.0, 10.0), (29.0, 30.0)] {
+        let mut side = long_sentence(2.0, 2.0 + open);
+        let before = kept(&side);
+        let t = Instant::now();
+        let began = hears_again(&mut side);
+        let end = side.lane.secs() - 0.1;
+        english(&mut side, began, &[(false, "a long one", 2.0, end)]);
+        let took = t.elapsed();
+        assert_eq!(side.lane.lang, EnUs);
+        let now = side.lane.secs();
+        says(&mut side, true, "it is over", 2.0, now);
+        talks(&mut side, f64::INFINITY, now + 1.0);
+        let after = kept(&side);
+        let pushes: Vec<_> = lock(&side.world).got.last().unwrap().pushes.clone();
+        let heard = (now * RATE).round() as usize - began;
+        let mb = |samples: usize| samples as f64 * 4.0 / 1e6;
+        println!(
+            "open for {open} s: {:.2} s heard again; kept {:.2} MB in {:.2} MB before, {:.2} in {:.2} after; {took:.2?} from asking to the change",
+            heard as f64 / RATE, mb(before.0), mb(before.1), mb(after.0), mb(after.1)
+        );
+        assert!((heard as f64 / RATE - again).abs() < 0.03, "{open}: {heard} samples again");
+        assert!(before.0 <= 31 * SECOND && before.1 <= 62 * SECOND, "{open}: {before:?}");
+        assert!(after.0 <= 11 * SECOND && after.1 <= 22 * SECOND, "{open}: {after:?}");
+        // 20 times as fast as it was said, 10 seconds at a time: no faster.
+        for pair in pushes.windows(2).take((again / AGAIN) as usize - 1) {
+            assert_eq!(pair[0].1, 10 * SECOND, "{open}");
+            assert!(pair[1].0 - pair[0].0 >= Duration::from_secs_f64(AGAIN / FAST * 0.95), "{open}: {pushes:?}");
+        }
+        assert!(took < Duration::from_secs(8), "{open}: {took:?}");
     }
 }
