@@ -83,3 +83,5 @@ cargo run --example listen -- call 60 "麥克風的 ID"
 | `windows` 0.62.2 | 微軟官方 `github.com/microsoft/windows-rs`，經 crates.io | MIT OR Apache-2.0 | `527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580` |
 
 它帶進來的 `windows-*` 套件來源與授權相同，雜湊值在 `Cargo.lock`。只在 Windows 編譯。
+
+（試驗用，會還原。）
