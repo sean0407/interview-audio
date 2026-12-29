@@ -1136,22 +1136,24 @@ fn a_sentence_that_began_while_the_model_loads_is_heard_whole() {
 /// meanwhile. That takes no more sound.
 #[test]
 fn a_sentence_that_gets_too_long_meanwhile_is_still_heard_whole() {
-    for what in ["still open", "settled", "asked for again", "Chinese broke"] {
+    let settled = ["settled", "settled, then asked for again", "settled, then Chinese broke"];
+    for what in ["still open", "asked for again", "Chinese broke"].into_iter().chain(settled) {
+        let over = what.starts_with("settled");
         let mut side = after_another();
         talks(&mut side, 6.0, 31.0);
         let began = hears_again(&mut side);
         assert!(began.abs_diff(5 * SECOND) <= PIECE, "{what}: heard again from {}", began as f64 / RATE);
-        talks(&mut side, 6.0, if what == "settled" { 37.0 } else { 39.0 });
-        if what == "settled" {
+        talks(&mut side, 6.0, if over { 37.0 } else { 39.0 });
+        if over {
             says(&mut side, true, "長句", 6.0, 36.9);
             talks(&mut side, f64::INFINITY, 39.0);
         }
-        if what == "asked for again" {
+        if what.ends_with("asked for again") {
             asks(&mut side, EnUs, false);
         }
-        if what == "Chinese broke" {
+        if what.ends_with("Chinese broke") {
             side.step(Step::Dies(ZhTw)).unwrap();
-            assert!(side.lane.now.is_none());
+            assert!(side.lane.now.is_none(), "{what}: it took over without a word");
         }
         // It gets all that has come.
         let t = Instant::now();
@@ -1184,6 +1186,30 @@ fn a_sentence_that_is_too_long_when_it_would_be_heard_again_keeps_its_old_words(
         assert_eq!(finals, ["長句", "the next"], "asked at {asked}: {got:?}");
         assert!((from.unwrap() - end).abs() < 1e-6, "asked at {asked}: {got:?}");
     }
+}
+
+/// Chinese broke while the model for English loads, so all of the sound waits:
+/// still no more than 30 seconds are heard again for a sentence. Its old words
+/// stay, and English tells what came after them.
+#[test]
+fn a_sentence_that_is_too_long_keeps_its_old_words_though_all_of_it_waits() {
+    let mut side = after_another();
+    talks(&mut side, 6.0, 31.0);
+    asks(&mut side, EnUs, false);
+    side.step(Step::Dies(ZhTw)).unwrap();
+    assert!(side.lane.now.is_none());
+    while side.pieces < 45 * PIECES {
+        side.give(1);
+        side.lane.turn().unwrap();
+    }
+    assert!(kept(&side).0 > 39 * SECOND, "this test shows nothing");
+    let end = side.lane.last().unwrap().end;
+    let began = gets_ready(&mut side);
+    english(&mut side, began, &[(true, "a long one", 6.0, end), (true, "the next", 32.0, 44.0)]);
+    let got = side.close();
+    let (finals, from) = stands(&got);
+    assert_eq!(finals, ["前一句", "長句", "the next"], "{got:?}");
+    assert!(from.unwrap() >= end - 1e-6, "{got:?}");
 }
 
 /// Samples that are kept, and room for how many.
