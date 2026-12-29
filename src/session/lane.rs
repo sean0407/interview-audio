@@ -15,6 +15,9 @@ use crate::{Engine, Event, Heard, Hearing, Lang, Result, Span, Speaker, Why};
 /// Seconds that are heard again in a new language, and that a `Hearing` takes
 /// at once.
 const AGAIN: f64 = 10.0;
+/// And at most, if a sentence that isn't settled began before that: it is heard
+/// again from its beginning.
+const LONG: f64 = 30.0;
 /// What was kept for an engine goes to it so many times as fast as it was said.
 const FAST: f64 = 20.0;
 /// A new language has caught up if it is this close to the end of the old text.
@@ -44,6 +47,8 @@ struct Recent {
     samples: VecDeque<f32>,
     /// All that ever came.
     total: usize,
+    /// So many of them are kept only for a long sentence.
+    long: usize,
 }
 
 impl Recent {
@@ -52,13 +57,17 @@ impl Recent {
         self.total += s.len();
     }
 
-    /// Keeps the last 10 seconds, and what comes after `sample`.
-    fn forget(&mut self, sample: usize) {
+    /// Keeps the last 10 seconds, and what comes after `sample`; and what comes
+    /// after `sentence`, but of that no more than the last 30.
+    fn forget(&mut self, sample: usize, sentence: usize) {
         let before = self.total.saturating_sub((AGAIN * RATE) as usize).min(sample);
-        self.samples.drain(..before.saturating_sub(self.first()));
-        // After minutes of waiting.
-        if self.samples.capacity() > 4 * self.samples.len().max((AGAIN * RATE) as usize) {
-            self.samples.shrink_to_fit();
+        let sentence = sentence.max(self.total.saturating_sub((LONG * RATE) as usize));
+        self.samples.drain(..before.min(sentence).saturating_sub(self.first()));
+        self.long = before.saturating_sub(self.first());
+        // After a long sentence, or minutes of waiting. As it doubles, 10 seconds
+        // never need more than what is left.
+        if self.samples.capacity() > 3 * self.samples.len().max((AGAIN * RATE) as usize) {
+            self.samples.shrink_to((2.0 * AGAIN * RATE) as usize);
         }
     }
 
@@ -233,6 +242,9 @@ pub(super) struct Lane {
     said: VecDeque<Span>,
     partial: Option<Words>,
     floor: f64,
+    /// The long sentence that wasn't settled when another language was asked for,
+    /// or the one that `next` hears whole, as it was then.
+    open: Option<Span>,
     /// The microphone's words that may be an echo, and until when they wait.
     held: VecDeque<(Instant, Words)>,
     /// The caller has a partial that nothing has replaced yet.
@@ -267,6 +279,7 @@ impl Lane {
             said: VecDeque::new(),
             partial: None,
             floor: 0.0,
+            open: None,
             held: VecDeque::new(),
             shown: false,
         }
@@ -327,18 +340,12 @@ impl Lane {
 
     /// What has come, or a moment's wait; false once the sound is over.
     fn take_sound(&mut self) -> bool {
-        let next = match &self.next {
-            Some(Coming { stage: Stage::CatchingUp(ear, _), .. }) => Some(ear.fed),
-            _ => None,
-        };
-        if self.patient && self.now.is_none() && next.is_none() && self.shared.ending.get().is_none() {
+        let coming = matches!(self.next, Some(Coming { stage: Stage::CatchingUp(..), .. }));
+        if self.patient && self.now.is_none() && !coming && self.shared.ending.get().is_none() {
             sleep(TICK);
             return true;
         }
-        // Without an engine all of it waits for one.
-        if let Some(now) = &self.now {
-            self.recent.forget(now.fed.min(next.unwrap_or(now.fed)));
-        }
+        self.forget();
         let mut more = true;
         match self.sound.recv_timeout(TICK) {
             Ok(first) => {
@@ -358,6 +365,21 @@ impl Lane {
             self.feed();
         }
         more
+    }
+
+    /// The sound that nobody needs any more. Without an engine all of it waits
+    /// for one.
+    fn forget(&mut self) {
+        if self.next.is_none() {
+            self.open = None;
+        }
+        let Some(now) = &self.now else { return };
+        let fed = match &self.next {
+            Some(Coming { stage: Stage::CatchingUp(ear, _), .. }) => now.fed.min(ear.fed),
+            _ => now.fed,
+        };
+        let sentence = self.whole(0.0).or(self.unsettled()).map_or(f64::INFINITY, |s| s.start - TAIL);
+        self.recent.forget(fed, (sentence * RATE) as usize);
     }
 
     fn get(&mut self, sound: Vec<f32>) {
@@ -392,6 +414,10 @@ impl Lane {
 
     /// The first reason counts. Whether the side is lost shows in `change`.
     fn breaks(&mut self, why: Why) {
+        // The next one hears all that is kept: not a long sentence just settled.
+        self.forget();
+        // Nobody settles a short one any more: its words stay as they are.
+        self.open = self.open.filter(|s| s.start < self.secs() - AGAIN);
         self.now = None;
         lock(&self.cut.sound).why = Some(self.broken.get_or_insert(why).clone());
     }
@@ -516,6 +542,7 @@ impl Lane {
             (self.asked, self.target, self.from_now) = (asked, lang, from_now);
             // One that hears the last seconds again would say them twice.
             self.next.take_if(|c| from_now && matches!(c.stage, Stage::CatchingUp(..)));
+            self.open = self.unsettled().filter(|s| !from_now && lang != self.lang && s.start < self.secs() - AGAIN);
         }
         if self.target == self.lang
             && let Some(why) = self.broken.take()
@@ -523,7 +550,7 @@ impl Lane {
             return Err(why);
         }
         let coming = matches!(self.next, Some(Coming { stage: Stage::CatchingUp(..), .. }));
-        if self.now.is_none() && !coming && self.recent.samples.len() as f64 > self.engine.load_buffer().as_secs_f64() * RATE {
+        if self.now.is_none() && !coming && (self.recent.samples.len() - self.recent.long) as f64 > self.engine.load_buffer().as_secs_f64() * RATE {
             // Rather than lose what was said without a word.
             return Err(self.broken.take().unwrap_or_else(|| Why::Failed("the model took too long to load".into())));
         }
@@ -682,22 +709,28 @@ impl Lane {
     }
 
     /// The sound goes on while something is waited for, and with it what is known
-    /// of an echo. Never more than a new engine takes at once.
+    /// of an echo. Never more than a new engine takes at once, whatever is kept
+    /// for a long sentence.
     fn get_more(&mut self) {
-        while self.recent.samples.len() < (2.0 * AGAIN * RATE) as usize
+        while self.recent.samples.len() < (2.0 * AGAIN * RATE) as usize + self.recent.long
             && let Ok(sound) = self.sound.try_recv()
         {
             self.get(sound);
         }
     }
 
-    /// `ear`, which is ready, is to get the last seconds, or all that has waited.
-    fn hear_again(&self, ear: &mut Ear) -> Trial {
+    /// `ear`, which is ready, is to get the last seconds and the sentence that
+    /// isn't settled, or all that has waited.
+    fn hear_again(&mut self, ear: &mut Ear) -> Trial {
         let kept = self.recent.first() as f64 / RATE;
         let again = if self.now.is_some() { kept.max(self.secs() - AGAIN) } else { kept };
         // It hears the end of a sentence that stays too: what it says of that
         // begins before `from`, unlike a short answer right after it.
-        let from = self.not_inside(again);
+        self.open = self.whole(kept);
+        let (again, from) = match self.open {
+            Some(s) if s.start < again => (self.secs() - LONG, s.start),
+            _ => (again, self.not_inside(again)),
+        };
         ear.fed = ((again.max(from - TAIL) * RATE).round() as usize).clamp(self.recent.first(), self.recent.total);
         let base = ear.fed as f64 / RATE;
         Trial { base, from, since: Instant::now(), words: vec![] }
@@ -718,12 +751,26 @@ impl Lane {
 
     /// Its last sentence, settled or not.
     fn last(&self) -> Option<Span> {
-        self.partial.as_ref().map(|w| w.span).or(self.said.back().copied())
+        self.unsettled().or(self.said.back().copied())
+    }
+
+    fn unsettled(&self) -> Option<Span> {
+        self.partial.as_ref().map(|w| w.span)
+    }
+
+    /// The sentence that is or was `open`, or else the one that `now` is in, if a
+    /// new language can hear it whole in the sound from `kept` on.
+    fn whole(&self, kept: f64) -> Option<Span> {
+        let first = kept.max(self.secs() - LONG);
+        // Its times may have moved since.
+        let open = self.open.and_then(|o| self.said.iter().copied().chain(self.unsettled()).find(|s| s.start < o.end && o.start < s.end));
+        let now = self.unsettled().filter(|_| self.now.is_some());
+        open.into_iter().chain(now).find(|s| s.start >= first)
     }
 
     /// `at`, or the end of the sentence that this would cut.
     fn not_inside(&self, at: f64) -> f64 {
-        self.said.iter().chain(self.partial.as_ref().map(|w| &w.span)).find(|s| s.start < at && at < s.end).map_or(at, |s| s.end)
+        self.said.iter().copied().chain(self.unsettled()).find(|s| s.start < at && at < s.end).map_or(at, |s| s.end)
     }
 
     /// Where it may take over without a word being lost, if it may.
@@ -734,6 +781,8 @@ impl Lane {
         // Not more than the last seconds, however long it took. A long sentence
         // may have been settled since.
         let from = self.not_inside(trial.from.max(self.secs() - AGAIN));
+        // But one that wasn't settled then it has heard from its beginning.
+        let from = self.whole(trial.base).map_or(from, |s| from.min(s.start));
         let end = self.last().map_or(0.0, |s| s.end);
         (end <= from || trial.heard(end)).then_some(Over::From(from))
     }
