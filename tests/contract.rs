@@ -7,6 +7,7 @@
 mod hearing;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
@@ -1316,6 +1317,344 @@ mod 介面 {
     #[test]
     fn set_lang_keeps_a_sentence_that_goes_on_well_past_the_old_one() {
         assert_eq!(same_sentence_ends_later(0.8), ["舊", "same", "two"]);
+    }
+
+    // ---- set_lang in the middle of a long sentence ----
+
+    /// One sentence as it is written down: more of it every second from `start`
+    /// on, up to `to`, where nothing has settled it yet.
+    fn talk(speaker: Speaker, lang: Lang, text: &str, start: f64, to: f64) -> Vec<Line> {
+        let mut lines: Vec<_> = (1..).map(|i| start + i as f64).take_while(|t| *t < to - 0.1).map(|t| saying(speaker, lang, t + 0.1, text, start, t)).collect();
+        lines.push(saying(speaker, lang, to, text, start, to - 0.1));
+        lines
+    }
+
+    /// `secs` of sound, not at the speed of talk, that Chinese has all heard. No
+    /// more comes: the time stays `secs`.
+    fn all_heard(engine: Arc<dyn Engine>, fake: &Fake, secs: f64) -> Run {
+        let r = begin(samples(secs, false), engine);
+        eventually("all of the sound heard", PATIENCE, || [THEIRS, MINE].iter().all(|s| heard_to(fake, ZH, *s) >= secs - 0.01));
+        r
+    }
+
+    /// The same, and English is asked for and takes over; all the events.
+    fn changed_at(secs: f64, lines: Vec<Line>) -> (Vec<Event>, Arc<Fake>) {
+        let engine = languages(Model::default(), lines);
+        let mut r = all_heard(engine.clone(), &engine, secs);
+        r.session.set_lang(EN);
+        r.until("English on both sides", |g| both_in(g, EN));
+        (r.stop(), engine)
+    }
+
+    fn from_of(got: &[Event], side: Speaker) -> f64 {
+        let Event::Lang { from, .. } = got[lang_of(got, side).expect("no change")] else { unreachable!() };
+        from
+    }
+
+    /// It began 18 or nearly 30 seconds ago: all of it comes in the new language
+    /// and nothing of it in the old one. The sentences before it stay.
+    #[test]
+    fn set_lang_hears_a_long_sentence_again_from_its_beginning() {
+        for (start, secs) in [(8.0, 26.0), (8.0, 37.5)] {
+            let mut lines = vec![
+                said(THEIRS, ZH, 4.1, "先前", 3.0, 4.0),
+                said(THEIRS, ZH, 7.6, "上一句", 6.0, 7.5),
+                said(THEIRS, EN, 4.1, "earlier", 3.0, 4.0),
+                said(THEIRS, EN, 7.6, "previous", 6.0, 7.5),
+                said(THEIRS, EN, secs, "all of the long sentence", start, secs - 0.1),
+            ];
+            lines.extend(talk(THEIRS, ZH, "很長的一句", start, secs));
+            let (got, engine) = changed_at(secs, lines);
+            assert_eq!(texts(&got, THEIRS), ["先前", "上一句", "all of the long sentence"], "{secs}: {got:?}");
+            assert!(!all_finals(&got).iter().any(|f| f.1 == "很長的一句"), "{secs}: {got:?}");
+            at(&got, "all of the long sentence", start, secs - 0.1);
+            let from = from_of(&got, THEIRS);
+            assert!((from - start).abs() < 0.05, "{secs}: from {from}");
+            // From a second before it, if that isn't more than 30 seconds.
+            let heard = ear(&engine, EN, THEIRS).unwrap();
+            let earliest = (start - 1.0).max(secs - 30.0);
+            assert!(heard.from >= earliest - 0.05 && heard.from <= start, "{secs}: heard again from {}", heard.from);
+            // Nobody spoke on the other side: 10 seconds as ever.
+            let mine = ear(&engine, EN, MINE).unwrap();
+            assert!((mine.from - (secs - 10.0)).abs() < 0.05, "{secs}: heard again from {}", mine.from);
+            assert!(engine.ears().iter().all(|e| !e.altered), "{:?}", engine.ears());
+            assert!(lost(&got).is_empty() && failed(&got).is_empty(), "{got:?}");
+        }
+    }
+
+    /// Only an open sentence counts, and only one that began longer ago: else the
+    /// new language gets 10 seconds, no more and no less.
+    #[test]
+    fn set_lang_without_a_long_open_sentence_hears_10_seconds_again() {
+        // How the Chinese goes, and where the English takes over from it.
+        let cases: [(&str, Vec<Line>, f64); 4] = [
+            ("nothing said", vec![], 16.0),
+            ("open for 9 seconds", talk(THEIRS, ZH, "開著", 17.0, 26.0), 16.0),
+            ("a long one, settled just before", [talk(THEIRS, ZH, "長的", 4.0, 25.0), vec![said(THEIRS, ZH, 25.5, "長的", 4.0, 25.0)]].concat(), 25.0),
+            ("a long one, settled long ago", [talk(THEIRS, ZH, "長的", 1.0, 14.0), vec![said(THEIRS, ZH, 14.5, "長的", 1.0, 14.0)]].concat(), 16.0),
+        ];
+        for (what, mut lines, takes_over) in cases {
+            lines.push(said(THEIRS, EN, 25.95, "open", 17.0, 25.9));
+            let settled = lines.iter().any(|l| l.lang == ZH && matches!(l.what, What::Final(..)));
+            let (got, engine) = changed_at(26.0, lines);
+            let from = from_of(&got, THEIRS);
+            assert!((from - takes_over).abs() < 0.05, "{what}: from {from}: {got:?}");
+            let heard = ear(&engine, EN, THEIRS).unwrap().from;
+            let want = 16.0_f64.max(takes_over - 1.0);
+            assert!((heard - want).abs() < 0.05, "{what}: heard again from {heard}");
+            assert_eq!(all_finals(&got).iter().filter(|f| !f.1.is_ascii()).count(), settled as usize, "{what}: {got:?}");
+            assert_eq!(texts(&got, THEIRS).contains(&"長的".to_string()), settled, "{what}: {got:?}");
+        }
+    }
+
+    /// It can't be heard again as a whole: what the old language made of it
+    /// stays, and the new one goes on after that. No word is missing.
+    #[test]
+    fn set_lang_in_a_sentence_of_more_than_30_seconds_keeps_the_old_words() {
+        let lines = vec![
+            said(THEIRS, EN, 35.9, "end of it", 34.0, 35.9),
+            said(THEIRS, EN, 37.0, "and the rest", 36.0, 36.9),
+        ];
+        let (got, engine) = changed_at(37.0, [talk(THEIRS, ZH, "太長的一句", 2.0, 36.0), lines].concat());
+        assert_eq!(texts(&got, THEIRS), ["太長的一句", "and the rest"], "{got:?}");
+        at(&got, "太長的一句", 2.0, 35.9);
+        let from = from_of(&got, THEIRS);
+        assert!((from - 35.9).abs() < 0.05, "from {from}");
+        assert!((ear(&engine, EN, THEIRS).unwrap().from - 34.9).abs() < 0.05, "{:?}", engine.ears());
+        assert!(lost(&got).is_empty() && failed(&got).is_empty(), "{got:?}");
+    }
+
+    /// The old language first wrote it down when its beginning was no longer
+    /// kept: the same.
+    #[test]
+    fn set_lang_in_a_sentence_that_was_written_down_too_late_keeps_the_old_words() {
+        let lines = vec![saying(THEIRS, ZH, 26.0, "晚寫的一句", 4.0, 25.5), said(THEIRS, EN, 26.0, "more", 25.4, 26.0)];
+        let (got, _) = changed_at(26.0, lines);
+        assert_eq!(all_finals(&got).iter().map(|f| f.1.as_str()).collect::<Vec<_>>()[..1], ["晚寫的一句"], "{got:?}");
+        assert_eq!(texts(&got, THEIRS)[0], "晚寫的一句", "{got:?}");
+        at(&got, "晚寫的一句", 4.0, 25.5);
+        let from = from_of(&got, THEIRS);
+        assert!((from - 25.5).abs() < 0.05, "from {from}");
+    }
+
+    #[test]
+    fn set_lang_from_now_hears_nothing_of_a_long_sentence_again() {
+        let mut lines = talk(THEIRS, ZH, "很長的一句", 8.0, 26.0);
+        lines.push(said(THEIRS, EN, 26.0, "again", 8.0, 25.9));
+        let engine = languages(Model::default(), lines);
+        let mut r = all_heard(engine.clone(), &engine, 26.0);
+        r.session.set_lang_from_now(EN);
+        r.until("English on both sides", |g| both_in(g, EN));
+        let got = r.stop();
+        assert_eq!(texts(&got, THEIRS), ["很長的一句"], "{got:?}");
+        at(&got, "很長的一句", 8.0, 25.9);
+        let from = from_of(&got, THEIRS);
+        assert!((from - 26.0).abs() < 0.05, "from {from}");
+        assert!(engine.ears().iter().filter(|e| e.lang == EN).all(|e| e.samples == 0), "{:?}", engine.ears());
+        assert!(lost(&got).is_empty() && failed(&got).is_empty(), "{got:?}");
+    }
+
+    /// At the speed of talk: while the new one hears it again, the old one
+    /// settles their sentence and mine goes on. Both come whole.
+    #[test]
+    fn set_lang_hears_a_long_sentence_again_that_ends_or_goes_on_meanwhile() {
+        let mut lines = vec![
+            said(THEIRS, ZH, 12.8, "他說完了", 0.5, 12.6),
+            saying(THEIRS, EN, 12.9, "their long", 0.5, 8.0),
+            said(THEIRS, EN, 14.0, "their long sentence is over", 0.5, 12.5),
+            saying(MINE, EN, 12.9, "my own", 0.9, 9.0),
+            saying(MINE, EN, 14.0, "my own answer goes", 0.9, 13.9),
+            said(MINE, EN, 15.5, "my own answer goes on until here", 0.9, 15.4),
+        ];
+        lines.extend(talk(THEIRS, ZH, "他說", 0.5, 11.5));
+        lines.extend(talk(MINE, ZH, "我還在回答", 0.9, 13.8));
+        let engine = languages(Model::default(), lines);
+        let mut r = run(&engine, 40.0);
+        eventually("more than 10 seconds of both", PATIENCE + PATIENCE, || [THEIRS, MINE].iter().all(|s| heard_to(&engine, ZH, *s) >= 11.6));
+        r.session.set_lang(EN);
+        r.until_final("their long sentence is over");
+        r.until_final("my own answer goes on until here");
+        let got = r.stop();
+        assert_eq!(texts(&got, THEIRS), ["their long sentence is over"], "{got:?}");
+        assert_eq!(texts(&got, MINE), ["my own answer goes on until here"], "{got:?}");
+        assert!(final_of(&got, "他說完了") < lang_of(&got, THEIRS).unwrap(), "the old one must go on: {got:?}");
+        for (side, start) in [(THEIRS, 0.5), (MINE, 0.9)] {
+            let from = from_of(&got, side);
+            assert!((from - start).abs() < 0.05, "{side:?} from {from}");
+        }
+        assert!(lost(&got).is_empty() && failed(&got).is_empty(), "{got:?}");
+    }
+
+    /// The stand-in engine, but what happens while English hears the sound again
+    /// comes when the test says so: Chinese breaks, or English says its words.
+    struct Cued {
+        engine: Arc<Fake>,
+        breaks: AtomicBool,
+        speaks: AtomicBool,
+    }
+
+    struct CuedEar(Box<dyn Hearing>, Lang, Arc<Cued>, Vec<Heard>);
+
+    struct OnCue(Arc<Cued>);
+
+    impl Engine for OnCue {
+        fn open(&self, lang: Lang) -> interview_audio::Result<Box<dyn Hearing>> {
+            Ok(Box::new(CuedEar(self.0.engine.open(lang)?, lang, self.0.clone(), vec![])))
+        }
+    }
+
+    impl Hearing for CuedEar {
+        fn push(&mut self, samples: &[f32]) -> interview_audio::Result<()> {
+            self.0.push(samples)
+        }
+
+        fn poll(&mut self) -> Vec<Heard> {
+            let (words, mut out): (Vec<_>, Vec<_>) = self.0.poll().into_iter().partition(|h| matches!(h, Heard::Partial(..) | Heard::Final(..)));
+            self.3.extend(words);
+            if self.1 == ZH || self.2.speaks.load(SeqCst) {
+                out.append(&mut self.3);
+            }
+            if self.1 == ZH && self.2.breaks.load(SeqCst) {
+                out.push(Heard::Failed(Why::NoDevice));
+            }
+            out
+        }
+
+        fn finish(self: Box<Self>) -> Vec<Heard> {
+            [self.3, self.0.finish()].concat()
+        }
+    }
+
+    /// They say a sentence, and then one for 18 seconds that isn't over; English
+    /// was asked for and has heard that, but says nothing yet.
+    fn heard_again_on_cue() -> (Run, Arc<Cued>) {
+        let mut lines = vec![
+            said(THEIRS, ZH, 7.6, "前一句", 5.0, 7.5),
+            said(THEIRS, ZH, f64::INFINITY, "很長的一句說完了", 8.0, 25.95),
+            said(THEIRS, EN, f64::INFINITY, "the long sentence is over", 8.0, 25.95),
+        ];
+        lines.extend(talk(THEIRS, ZH, "很長的一句", 8.0, 26.0));
+        lines.extend(talk(THEIRS, EN, "the long sentence", 8.0, 26.0));
+        let cued = Arc::new(Cued { engine: languages(Model::default(), lines), breaks: false.into(), speaks: false.into() });
+        let mut r = all_heard(Arc::new(OnCue(cued.clone())), &cued.engine, 26.0);
+        r.session.set_lang(EN);
+        hears_it_again(&mut r, &cued, 1);
+        (r, cued)
+    }
+
+    /// Their `nth` English `Hearing` has all of the sound; they are still in
+    /// Chinese.
+    #[track_caller]
+    fn hears_it_again(r: &mut Run, cued: &Cued, nth: usize) {
+        let theirs = || cued.engine.ears().into_iter().filter(|e| e.lang == EN && e.speaker == Some(THEIRS)).collect::<Vec<_>>();
+        eventually("heard again", PATIENCE, || theirs().get(nth - 1).is_some_and(|e| e.to >= 25.99));
+        // Nobody spoke on the other side: it changes at once, after a few turns.
+        r.until("the other side's change", |g| lang_of(g, MINE).is_some());
+        std::thread::sleep(Duration::from_millis(200));
+        r.got.extend(r.session.events().try_iter());
+        assert!(!changed(&r.got).contains(&(THEIRS, EN)), "changed before it had caught up: {:?}", r.got);
+        let from = theirs()[nth - 1].from;
+        assert!((from - 7.0).abs() < 0.05, "heard again from {from}");
+    }
+
+    #[test]
+    fn set_lang_in_a_long_sentence_takes_over_from_an_old_one_that_breaks() {
+        let (mut r, cued) = heard_again_on_cue();
+        cued.breaks.store(true, SeqCst);
+        eventually("the old one is gone", PATIENCE, || ear(&cued.engine, ZH, THEIRS).unwrap().dropped);
+        cued.speaks.store(true, SeqCst);
+        r.until("Lang for them", |g| lang_of(g, THEIRS).is_some());
+        let got = r.stop();
+        assert_eq!(texts(&got, THEIRS), ["前一句", "the long sentence is over"], "{got:?}");
+        assert!((from_of(&got, THEIRS) - 8.0).abs() < 0.05, "{got:?}");
+        assert!(lost(&got).iter().all(|l| l.0 != THEIRS) && failed(&got).is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn set_lang_in_a_long_sentence_stopped_before_it_caught_up_keeps_the_old_words() {
+        let (r, _) = heard_again_on_cue();
+        let got = r.stop();
+        assert_eq!(lang_of(&got, THEIRS), None, "{got:?}");
+        assert_eq!(texts(&got, THEIRS), ["前一句", "很長的一句說完了"], "{got:?}");
+        assert!(lost(&got).is_empty() && failed(&got).is_empty(), "{got:?}");
+    }
+
+    /// Back while the new one hears it again: the sentence goes on. And to the new
+    /// one once more: that hears all of it, too.
+    #[test]
+    fn set_lang_back_and_forth_in_a_long_sentence() {
+        let (mut r, cued) = heard_again_on_cue();
+        r.session.set_lang(ZH);
+        r.until("Chinese for them", |g| changed(g).contains(&(THEIRS, ZH)));
+        assert!(words(&r.got, THEIRS)[1..].iter().all(|w| *w == (false, "很長的一句")), "{:?}", r.got);
+        r.until("Chinese for me", |g| changed(g).contains(&(MINE, ZH)));
+        r.session.set_lang(EN);
+        hears_it_again(&mut r, &cued, 2);
+        cued.speaks.store(true, SeqCst);
+        r.until("English for them", |g| changed(g).contains(&(THEIRS, EN)));
+        let from = r.got.iter().find_map(|e| if let Event::Lang { speaker: THEIRS, lang: EN, from } = e { Some(*from) } else { None });
+        assert!((from.unwrap() - 8.0).abs() < 0.05, "from {from:?}");
+        // It is still open: the next language hears it whole as well.
+        let had = r.got.len();
+        r.session.set_lang(ZH);
+        r.until("Chinese again", |g| changed(&g[had..]).contains(&(THEIRS, ZH)));
+        let got = r.stop();
+        assert!((from_of(&got[had..], THEIRS) - 8.0).abs() < 0.05, "{got:?}");
+        assert_eq!(texts(&got, THEIRS), ["前一句", "很長的一句說完了"], "{got:?}");
+        assert!(lost(&got).is_empty() && failed(&got).is_empty(), "{got:?}");
+    }
+
+    /// English fails, as `en` and `line` say, in a long sentence: that goes on
+    /// as if nothing had been.
+    fn long_sentence_stays(en: Model, line: Option<Line>) {
+        let mut lines = talk(THEIRS, ZH, "很長的一句", 8.0, 26.0);
+        lines.push(said(THEIRS, ZH, f64::INFINITY, "很長的一句說完了", 8.0, 25.95));
+        lines.extend(line);
+        let engine = languages(en, lines);
+        let mut r = all_heard(engine.clone(), &engine, 26.0);
+        r.session.set_lang(EN);
+        r.until("LangFailed for them", |g| failed(g).contains(&(THEIRS, EN)));
+        let got = r.stop();
+        assert_eq!(lang_of(&got, THEIRS), None, "{got:?}");
+        let (last, before) = words(&got, THEIRS).split_last().map(|(l, b)| (*l, b.to_vec())).unwrap();
+        assert!(last == (true, "很長的一句說完了") && before.iter().all(|w| *w == (false, "很長的一句")), "{got:?}");
+        at(&got, "很長的一句說完了", 8.0, 25.95);
+        assert!(lost(&got).is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn set_lang_that_cannot_open_leaves_a_long_sentence_alone() {
+        long_sentence_stays(Model { refuses: (0..100).collect(), ..Model::default() }, None);
+        long_sentence_stays(Model { broken: Some(Why::NoModel), ..slow(0.3) }, None);
+    }
+
+    /// It breaks, or can't keep up, in the middle of what it hears again.
+    #[test]
+    fn set_lang_that_fails_while_it_hears_a_long_sentence_again_leaves_it_alone() {
+        for what in [What::Fail(Why::Failed("壞了".into())), What::Overrun] {
+            long_sentence_stays(Model::default(), Some(line(THEIRS, EN, 20.0, what)));
+        }
+    }
+
+    /// Time is up before the new one has said anything: it takes over from now,
+    /// and the old words are settled as they are.
+    #[test]
+    fn set_lang_that_takes_over_late_keeps_a_long_sentence_under_way() {
+        let engine = fake(Script { lines: talk(THEIRS, ZH, "很長的一句", 8.0, 26.0), catch_up_timeout: Some(Duration::from_millis(1500)), ..Script::default() });
+        let mut r = all_heard(engine.clone(), &engine, 26.0);
+        r.late = true;
+        let t = Instant::now();
+        r.session.set_lang(EN);
+        r.until("Lang for them", |g| lang_of(g, THEIRS).is_some());
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(1400), "it didn't wait to hear it again: {took:?}: {:?}", r.got);
+        let got = r.stop();
+        assert_eq!(texts(&got, THEIRS), ["很長的一句"], "{got:?}");
+        at(&got, "很長的一句", 8.0, 25.9);
+        assert!(final_of(&got, "很長的一句") < lang_of(&got, THEIRS).unwrap(), "{got:?}");
+        let from = from_of(&got, THEIRS);
+        assert!((from - 26.0).abs() < 0.05, "from {from}");
+        assert!(lost(&got).is_empty() && failed(&got).is_empty(), "{got:?}");
     }
 
     // ---- set_lang while the first model has a backlog ----

@@ -10,12 +10,12 @@ mod hour;
 mod times;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use hearing::{hearing_contract, hearing_keeps_a_backlog};
 use interview_audio::engine::local_from;
-use interview_audio::{Engine, Event, Heard, Input, Lang, Session, Span, Speaker, Why};
+use interview_audio::{Engine, Event, Heard, Hearing, Input, Lang, Session, Span, Speaker, Why};
 
 const ZH: Lang = Lang::ZhTw;
 const EN: Lang = Lang::EnUs;
@@ -261,6 +261,200 @@ fn it_changes_to_the_language_that_is_spoken() {
     until(&s, &mut got, "to the end", |got| finals(got, THEIRS).iter().any(|f| f.1.end > second));
     got.extend(s.stop());
     none_lost(&got);
+}
+
+// ---- how long a change takes in the middle of a sentence ----
+
+/// `secs` of talk that never comes to an end: the first part of one sentence
+/// after the other, so that the model has no reason for a full stop. It still
+/// writes one now and then.
+fn endless(names: &[String], secs: f64) -> Vec<f32> {
+    let want = (secs * RATE as f64) as usize;
+    let parts: Vec<f32> = names
+        .iter()
+        .flat_map(|name| {
+            let c = clip(name);
+            let to = c.start + (c.end - c.start) * 0.6;
+            c.samples[(c.start * RATE as f64) as usize..(to * RATE as f64) as usize].to_vec()
+        })
+        .collect();
+    parts.iter().copied().cycle().take(want).collect()
+}
+
+/// How long the model takes to write all of this down, which it gets as a new
+/// language does: 10 seconds at a time, 20 times as fast as they were said. And
+/// the longest sentence that was open on the way.
+fn gets_through(sound: &[f32]) -> (Duration, Span) {
+    let mut h = x_asr().open(EN).expect("open");
+    let t = Instant::now();
+    while !h.poll().contains(&Heard::Ready) {
+        assert!(t.elapsed() < PATIENCE, "never ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let secs = sound.len() as f64 / RATE as f64;
+    let (mut pieces, mut longest, t) = (sound.chunks(10 * RATE).enumerate().peekable(), Span { start: 0.0, end: 0.0 }, Instant::now());
+    loop {
+        while let Some((_, piece)) = pieces.next_if(|(i, _)| t.elapsed() >= Duration::from_millis(500) * *i as u32) {
+            h.push(piece).expect("push");
+        }
+        for heard in h.poll() {
+            let (open, s) = match heard {
+                Heard::Partial(_, s) => (true, s),
+                Heard::Final(_, s) => (false, s),
+                Heard::Failed(why) => panic!("{why:?}"),
+                _ => continue,
+            };
+            if open && s.end - s.start > longest.end - longest.start {
+                longest = s;
+            }
+            // It writes the last words only once it has heard more.
+            if s.end > secs - 1.5 {
+                return (t.elapsed(), longest);
+            }
+        }
+        assert!(t.elapsed() < PATIENCE, "it doesn't get through {secs} seconds");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// What a `Hearing` for English got: whether any of it wasn't silent, how many
+/// samples, and when it was ready.
+#[derive(Default)]
+struct Got {
+    loud: bool,
+    samples: usize,
+    ready: Option<Instant>,
+}
+
+/// The model, and what those for English got.
+struct Watched(Arc<dyn Engine>, Arc<Mutex<Vec<Got>>>);
+
+struct WatchedEar(Box<dyn Hearing>, Arc<Mutex<Vec<Got>>>, Option<usize>);
+
+impl Engine for Watched {
+    fn open(&self, lang: Lang) -> interview_audio::Result<Box<dyn Hearing>> {
+        let ear = self.0.open(lang)?;
+        let mut got = self.1.lock().unwrap();
+        let id = (lang == EN).then_some(got.len());
+        if id.is_some() {
+            got.push(Got::default());
+        }
+        Ok(Box::new(WatchedEar(ear, self.1.clone(), id)))
+    }
+
+    fn words_stay(&self) -> bool {
+        self.0.words_stay()
+    }
+}
+
+impl Hearing for WatchedEar {
+    fn push(&mut self, samples: &[f32]) -> interview_audio::Result<()> {
+        if let Some(i) = self.2 {
+            let got = &mut self.1.lock().unwrap()[i];
+            got.loud |= samples.iter().any(|v| *v != 0.0);
+            got.samples += samples.len();
+        }
+        self.0.push(samples)
+    }
+
+    fn poll(&mut self) -> Vec<Heard> {
+        let heard = self.0.poll();
+        if let Some(i) = self.2
+            && heard.contains(&Heard::Ready)
+        {
+            self.1.lock().unwrap()[i].ready = Some(Instant::now());
+        }
+        heard
+    }
+
+    fn finish(self: Box<Self>) -> Vec<Heard> {
+        self.0.finish()
+    }
+}
+
+/// They talk, and another language is asked for once a sentence has been open
+/// for `open` seconds. Whether there was one.
+fn change_in_a_sentence(talk: &[f32], open: f64) -> bool {
+    // So that even in a short sentence there are 10 seconds to hear again.
+    let theirs = [silence(3), talk.to_vec()].concat();
+    let length = theirs.len() as f64 / RATE as f64;
+    let seen: Arc<Mutex<Vec<Got>>> = Arc::default();
+    let s = Session::start(Input::Samples { theirs, mine: silence(1), realtime: true }, ZH, Arc::new(Watched(x_asr(), seen.clone()))).expect("start");
+    let (mut got, mut began) = (vec![], None);
+    let (open, start) = loop {
+        if let Ok(e) = s.events().recv_timeout(Duration::from_millis(20)) {
+            match &e {
+                Event::Partial { speaker: THEIRS, text, span } => began = (!text.is_empty()).then_some(span.start),
+                Event::Final { speaker: THEIRS, .. } => began = None,
+                _ => {}
+            }
+            got.push(e);
+        }
+        let now = s.now();
+        if let Some(b) = began.filter(|b| now - b >= open) {
+            break (now - b, b);
+        }
+        if now > length - 2.0 {
+            return false;
+        }
+    };
+    let asked = Instant::now();
+    s.set_lang(EN);
+    let change = |e: &Event| if let Event::Lang { speaker: THEIRS, lang: EN, from } = e { Some(*from) } else { None };
+    until(&s, &mut got, "changed", |got| got.iter().any(|e| change(e).is_some()));
+    let (changed, now) = (Instant::now(), s.now());
+    // The other side's got nothing, or only silence.
+    let (samples, ready) = seen.lock().unwrap().iter().find(|g| g.loud).map(|g| (g.samples, g.ready.expect("ready"))).expect("English heard them");
+    let from = got.iter().find_map(change).unwrap();
+    let caught_up = changed - ready;
+    // It has all of the sound by now, give or take what is on its way.
+    let again = samples as f64 / RATE as f64 - caught_up.as_secs_f64();
+    println!(
+        "a sentence open for {open:.1} s: about {again:.1} s heard again; {:.2} s from set_lang to Lang, {:.2} s of it from Ready on; `from` is {from:.1}, {:.1} s back, and the sentence began at {start:.1}",
+        (changed - asked).as_secs_f64(), caught_up.as_secs_f64(), now - from
+    );
+    got.extend(s.stop());
+    none_lost(&got);
+    // Else time was up, and it took over from now.
+    assert!(caught_up < x_asr().catch_up_timeout(), "it didn't catch up: {caught_up:?}");
+    // A long one comes whole if it wasn't older than 30 seconds when English
+    // began to hear it again, however long that took. Not too close to that.
+    let age = now - caught_up.as_secs_f64() - start;
+    if (10.0..29.0).contains(&age) {
+        assert!((from - start).abs() < 1.0, "it began at {start:.1}, and is heard again only from {from:.1}");
+    }
+    true
+}
+
+/// Printed, for this computer. A sentence is cut by a full stop, a pause of 0.7
+/// seconds, or after 30: which talk stays open for long only the model tells.
+#[test]
+fn how_long_a_change_in_a_long_sentence_takes() {
+    let names = |of: &str, n: usize| (1..=n).map(|i| format!("{of}{i}")).collect::<Vec<_>>();
+    let mut best: Option<(f64, Vec<f32>)> = None;
+    for (of, n) in [("mixed", 12), ("en", 4), ("plain", 8)] {
+        let talk = endless(&names(of, n), 36.0);
+        let (ten, _) = gets_through(&talk[..10 * RATE]);
+        let (thirty, s) = gets_through(&talk[..30 * RATE]);
+        let open = s.end - s.start;
+        println!("{of}: {ten:.2?} to get through 10 s, {thirty:.2?} through 30 s; the longest open sentence is {open:.1} s, from {:.1}", s.start);
+        if best.as_ref().is_none_or(|b| open > b.0) {
+            // From a bit before it, as the model needs a beginning.
+            best = Some((open, talk[((s.start - 0.3).max(0.0) * RATE as f64) as usize..].to_vec()));
+        }
+        if open > 20.0 {
+            break;
+        }
+    }
+    let (open, talk) = best.unwrap();
+    // Time to catch up, before it is cut.
+    let long = (open - 2.0).min(25.0);
+    if long <= 10.5 || !change_in_a_sentence(&talk, long) {
+        println!("no sentence stayed open for more than 10 seconds: only the times above tell");
+    }
+    if !change_in_a_sentence(&talk, 7.0_f64.min(open - 1.0)) {
+        println!("no short one either");
+    }
 }
 
 // ---- without a model that works ----
