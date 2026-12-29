@@ -1,4 +1,4 @@
-//! All that only macOS has.
+//! All that only macOS has. (A trial, to be undone.)
 
 mod access;
 mod apple;
