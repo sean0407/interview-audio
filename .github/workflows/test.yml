@@ -8,12 +8,36 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: test-${{ github.ref }}
+  # On main each push is a group of its own: none ends another, not even one that waits.
+  group: test-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 jobs:
-  macos:
+  # Whether the Mac is needed: not for documents only. Running all jobs again
+  # always runs it, which is how to have a full run before a merge.
+  decide:
     # A branch of this repo has its own run already.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # to see where this branch goes
+    outputs:
+      mac: ${{ steps.mac.outputs.mac }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # all branches, and all that this one changed
+      - run: python3 .github/test-needs-mac.py
+      - id: mac
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: .github/needs-mac.sh
+  macos:
+    needs: decide
+    if: needs.decide.outputs.mac == 'true'
     runs-on: macos-26
     timeout-minutes: 20
     steps:
@@ -41,11 +65,21 @@ jobs:
       - run: rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0
       - run: cargo check --locked --all-targets
       - run: cargo test --locked
-  # The one to look at: everything above passed. What the Mac skipped is in its
-  # summary.
+  # The one to look at: everything above passed, or the Mac wasn't needed. One that
+  # failed, was cancelled or got no machine isn't fine. What the Mac skipped is in
+  # its summary.
   all:
     if: always() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository)
-    needs: [macos, windows]
+    needs: [decide, macos, windows]
     runs-on: ubuntu-latest
     steps:
-      - run: test "${{ needs.macos.result }} ${{ needs.windows.result }}" = "success success"
+      - env:
+          DECIDED: ${{ needs.decide.result }}
+          NEEDED: ${{ needs.decide.outputs.mac }}
+          MACOS: ${{ needs.macos.result }}
+          WINDOWS: ${{ needs.windows.result }}
+        run: |
+          case "$DECIDED $NEEDED $MACOS $WINDOWS" in
+            "success true success success" | "success false skipped success") ;;
+            *) echo "Not all of it passed: $DECIDED $NEEDED $MACOS $WINDOWS"; exit 1 ;;
+          esac
