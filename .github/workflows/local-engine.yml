@@ -28,7 +28,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: local-engine-${{ github.ref }}
+  # On main none ends another.
+  group: local-engine-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 jobs:
   windows:
