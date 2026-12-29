@@ -16,7 +16,7 @@ use crate::{Engine, Event, Heard, Hearing, Lang, Result, Span, Speaker, Why};
 /// at once.
 const AGAIN: f64 = 10.0;
 /// And at most, if a sentence that isn't settled began before that: it is heard
-/// again from its beginning.
+/// again from its beginning. Counted from when that starts, however long it takes.
 const LONG: f64 = 30.0;
 /// What was kept for an engine goes to it so many times as fast as it was said.
 const FAST: f64 = 20.0;
@@ -379,7 +379,7 @@ impl Lane {
             Some(Coming { stage: Stage::CatchingUp(ear, _), .. }) => now.fed.min(ear.fed),
             _ => now.fed,
         };
-        let sentence = self.whole(0.0).or(self.unsettled()).map_or(f64::INFINITY, |s| s.start - TAIL);
+        let sentence = self.whole(self.secs() - LONG).or(self.unsettled()).map_or(f64::INFINITY, |s| s.start - TAIL);
         self.recent.forget(fed, (sentence * RATE) as usize);
     }
 
@@ -417,7 +417,7 @@ impl Lane {
     fn breaks(&mut self, why: Why) {
         // The next one hears all that is kept: not a long sentence just settled.
         self.forget();
-        self.open = self.whole(0.0).or(self.unsettled()).filter(|s| s.start < self.secs() - AGAIN);
+        self.open = self.whole(self.reach()).or(self.unsettled()).filter(|s| s.start < self.secs() - AGAIN);
         self.now = None;
         lock(&self.cut.sound).why = Some(self.broken.get_or_insert(why).clone());
     }
@@ -544,7 +544,7 @@ impl Lane {
             } else if self.now.is_some() {
                 // Asked for once more, it is still the one from the first time.
                 self.open = self.open.filter(|_| lang == self.target);
-                self.open = self.whole(0.0).or(self.unsettled());
+                self.open = self.whole(self.reach()).or(self.unsettled());
             }
             (self.asked, self.target, self.from_now) = (asked, lang, from_now);
             // One that hears the last seconds again would say them twice.
@@ -732,7 +732,7 @@ impl Lane {
         let again = if self.now.is_some() { kept.max(self.secs() - AGAIN) } else { kept };
         // It hears the end of a sentence that stays too: what it says of that
         // begins before `from`, unlike a short answer right after it.
-        self.open = self.whole(kept);
+        self.open = self.whole(kept.max(self.secs() - LONG));
         let (again, from) = match self.open {
             Some(s) if s.start < again => (self.secs() - LONG, s.start),
             _ => (again, self.not_inside(again)),
@@ -764,10 +764,17 @@ impl Lane {
         self.partial.as_ref().map(|w| w.span)
     }
 
-    /// The sentence that is or was `open`, or else the one that `now` is in, if a
-    /// new language can hear it whole in the sound from `kept` on.
-    fn whole(&self, kept: f64) -> Option<Span> {
-        let first = kept.max(self.secs() - LONG);
+    /// From where on `next` hears the sound again, or could if it began now.
+    fn reach(&self) -> f64 {
+        match &self.next {
+            Some(Coming { stage: Stage::CatchingUp(_, trial), .. }) => trial.base,
+            _ => self.secs() - LONG,
+        }
+    }
+
+    /// The sentence that is or was `open`, or else the one that `now` is in, if
+    /// all of it is in the sound from `first` on.
+    fn whole(&self, first: f64) -> Option<Span> {
         // Its times may have moved since.
         let open = self.open.and_then(|o| self.said.iter().copied().chain(self.unsettled()).find(|s| s.start < o.end && o.start < s.end));
         let now = self.unsettled().filter(|_| self.now.is_some());
@@ -787,7 +794,8 @@ impl Lane {
         // Not more than the last seconds, however long it took. A long sentence
         // may have been settled since.
         let from = self.not_inside(trial.from.max(self.secs() - AGAIN));
-        // But one that wasn't settled then it has heard from its beginning.
+        // But one that wasn't settled then it has heard from its beginning, and
+        // that counts however long ago it is by now.
         let from = self.whole(trial.base).map_or(from, |s| from.min(s.start));
         let end = self.last().map_or(0.0, |s| s.end);
         (end <= from || trial.heard(end)).then_some(Over::From(from))

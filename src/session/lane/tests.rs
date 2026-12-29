@@ -1131,27 +1131,59 @@ fn a_sentence_that_began_while_the_model_loads_is_heard_whole() {
     comes_whole(side, began, (12.0, 25.9), &["前一句"], "began at 12");
 }
 
-/// It was not too long when English began to hear it again, but is when English
-/// has caught up: the old words stay, and the new ones go on after them.
+/// 25 seconds when English began to hear it again, and 33 when English has
+/// caught up: it heard the beginning, so all of it counts, whatever else happens
+/// meanwhile. That takes no more sound.
 #[test]
-fn a_sentence_that_gets_too_long_meanwhile_keeps_its_old_words() {
-    let mut side = long_sentence(1.0, 29.0);
-    let began = hears_again(&mut side);
-    talks(&mut side, 1.0, 33.0);
-    says(&mut side, false, "長句", 1.0, 33.0);
-    talks(&mut side, f64::INFINITY, 34.0);
-    // It gets all that has come.
-    let t = Instant::now();
-    while lock(&side.world).got.last().unwrap().pieces.end < side.pieces {
-        assert!(t.elapsed() < FOREVER);
-        side.lane.turn().unwrap();
+fn a_sentence_that_gets_too_long_meanwhile_is_still_heard_whole() {
+    for what in ["still open", "settled", "asked for again", "Chinese broke"] {
+        let mut side = after_another();
+        talks(&mut side, 6.0, 31.0);
+        let began = hears_again(&mut side);
+        assert!(began.abs_diff(5 * SECOND) <= PIECE, "{what}: heard again from {}", began as f64 / RATE);
+        talks(&mut side, 6.0, if what == "settled" { 37.0 } else { 39.0 });
+        if what == "settled" {
+            says(&mut side, true, "長句", 6.0, 36.9);
+            talks(&mut side, f64::INFINITY, 39.0);
+        }
+        if what == "asked for again" {
+            asks(&mut side, EnUs, false);
+        }
+        if what == "Chinese broke" {
+            side.step(Step::Dies(ZhTw)).unwrap();
+            assert!(side.lane.now.is_none());
+        }
+        // It gets all that has come.
+        let t = Instant::now();
+        while lock(&side.world).got.last().unwrap().pieces.end < side.pieces {
+            assert!(t.elapsed() < FOREVER);
+            side.lane.turn().unwrap();
+        }
+        assert!(kept(&side).0 <= 31 * SECOND, "{what}: {} seconds kept", kept(&side).0 / SECOND);
+        let end = side.lane.last().unwrap().end;
+        comes_whole(side, began, (6.0, end), &["前一句"], what);
     }
-    english(&mut side, began, &[(true, "a long one", 1.0, 33.0), (true, "the next", 33.2, 34.0)]);
-    let now = side.lane.secs();
-    let got = side.close();
-    let (finals, from) = stands(&got);
-    assert!(finals.contains(&"長句") && finals.last() == Some(&"the next"), "{got:?}");
-    assert!(from.unwrap() >= now - 30.0, "{got:?}");
+}
+
+/// Too long when English could begin to hear it again, though perhaps not yet
+/// when it was asked for: it takes over at once, after the old words.
+#[test]
+fn a_sentence_that_is_too_long_when_it_would_be_heard_again_keeps_its_old_words() {
+    for asked in [25.0, 33.0] {
+        let mut side = long_sentence(1.0, asked);
+        asks(&mut side, EnUs, false);
+        talks(&mut side, 1.0, 33.0);
+        let end = side.lane.last().unwrap().end;
+        let began = gets_ready(&mut side);
+        assert_eq!(side.lane.lang, EnUs, "asked at {asked}: it waits for words");
+        assert!((began as f64 - (end - TAIL) * RATE).abs() <= 1.0, "asked at {asked}: from {began}");
+        talks(&mut side, f64::INFINITY, 34.0);
+        english(&mut side, began, &[(true, "the next", 33.2, 34.0)]);
+        let got = side.close();
+        let (finals, from) = stands(&got);
+        assert_eq!(finals, ["長句", "the next"], "asked at {asked}: {got:?}");
+        assert!((from.unwrap() - end).abs() < 1e-6, "asked at {asked}: {got:?}");
+    }
 }
 
 /// Samples that are kept, and room for how many.

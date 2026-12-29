@@ -381,7 +381,7 @@ fn change_in_a_sentence(talk: &[f32], open: f64) -> bool {
     let seen: Arc<Mutex<Vec<Got>>> = Arc::default();
     let s = Session::start(Input::Samples { theirs, mine: silence(1), realtime: true }, ZH, Arc::new(Watched(x_asr(), seen.clone()))).expect("start");
     let (mut got, mut began) = (vec![], None);
-    let open = loop {
+    let (open, start) = loop {
         if let Ok(e) = s.events().recv_timeout(Duration::from_millis(20)) {
             match &e {
                 Event::Partial { speaker: THEIRS, text, span } => began = (!text.is_empty()).then_some(span.start),
@@ -391,8 +391,8 @@ fn change_in_a_sentence(talk: &[f32], open: f64) -> bool {
             got.push(e);
         }
         let now = s.now();
-        if let Some(since) = began.map(|b| now - b).filter(|o| *o >= open) {
-            break since;
+        if let Some(b) = began.filter(|b| now - b >= open) {
+            break (now - b, b);
         }
         if now > length - 2.0 {
             return false;
@@ -410,13 +410,19 @@ fn change_in_a_sentence(talk: &[f32], open: f64) -> bool {
     // It has all of the sound by now, give or take what is on its way.
     let again = samples as f64 / RATE as f64 - caught_up.as_secs_f64();
     println!(
-        "a sentence open for {open:.1} s: about {again:.1} s heard again; {:.2} s from set_lang to Lang, {:.2} s of it from Ready on; `from` is {:.1} s back",
+        "a sentence open for {open:.1} s: about {again:.1} s heard again; {:.2} s from set_lang to Lang, {:.2} s of it from Ready on; `from` is {from:.1}, {:.1} s back, and the sentence began at {start:.1}",
         (changed - asked).as_secs_f64(), caught_up.as_secs_f64(), now - from
     );
     got.extend(s.stop());
     none_lost(&got);
     // Else time was up, and it took over from now.
     assert!(caught_up < x_asr().catch_up_timeout(), "it didn't catch up: {caught_up:?}");
+    // A long one comes whole if it wasn't older than 30 seconds when English
+    // began to hear it again, however long that took. Not too close to that.
+    let age = now - caught_up.as_secs_f64() - start;
+    if (10.0..29.0).contains(&age) {
+        assert!((from - start).abs() < 1.0, "it began at {start:.1}, and is heard again only from {from:.1}");
+    }
     true
 }
 
